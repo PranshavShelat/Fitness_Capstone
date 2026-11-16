@@ -62,9 +62,12 @@ with mp_pose.Pose(min_detection_confidence=0.5, min_tracking_confidence=0.5) as 
                 if CURRENT_MODE in REP_TRANSITIONS:
                     worked, rest = REP_TRANSITIONS[CURRENT_MODE]
                     rep_done = prev_stage == worked and state.get("stage") == rest
-                cue = coach.observe(fb, clr, rep_done, is_hold=CURRENT_MODE in HOLD_MODES)
+                # Same coach, same phrases and same pacing as the web app.
+                cue = coach.observe(fb, clr, rep_done, is_hold=CURRENT_MODE in HOLD_MODES,
+                                    landmarks=landmarks, mode=CURRENT_MODE,
+                                    side=(state or {}).get("side"))
                 if cue:
-                    speak(cue["text"], force=cue["urgent"])
+                    speak(cue["text"], urgent=cue["urgent"])
 
                 cv2.rectangle(image, (0, 0), (640, 115), (0, 0, 0), -1)
                 cv2.putText(image, f"EXERCISE: {CURRENT_MODE}", (10, 25),

@@ -164,8 +164,9 @@ async def process_frame(websocket):
         "plan_updates": {},
         # Strong references to background tasks so they aren't garbage-collected.
         "tasks": set(),
-        # Judges each 5 s window of frames and decides the ONE thing to say -
-        # the browser speaks only these cues, never the raw per-frame text.
+        # Rep-driven voice coach: silent by default, speaks only on confirmed
+        # faults, fixes and clean streaks (voice_coach.py). The browser speaks
+        # only these cues, never the raw per-frame text.
         "coach": VoiceCoach(),
     }
 
@@ -271,7 +272,12 @@ async def process_frame(websocket):
                 await _flush_fault(session)
                 _reset_fault_tracking(session)
 
-            voice_cue = session["coach"].observe(fb, clr, rep_completed, is_hold=mode in HOLD_MODES)
+            # The coach also gets the landmarks (and the body side the engine is
+            # reading) so it can check a fault's joints were really visible
+            # before SPEAKING about it. What is logged above is unchanged.
+            voice_cue = session["coach"].observe(
+                fb, clr, rep_completed, is_hold=mode in HOLD_MODES,
+                landmarks=landmarks, mode=mode, side=(state or {}).get("side"))
 
             # Convert BGR (OpenCV) color to Hex or RGB string for CSS
             css_color = f"rgb({clr[2]}, {clr[1]}, {clr[0]})"
@@ -284,8 +290,8 @@ async def process_frame(websocket):
                 "mode": mode,
                 "repCompleted": rep_completed,
                 "plankHoldDelta": round(plank_hold_delta, 3),
-                # None on most frames; {"text", "kind", "urgent", "source"} when the
-                # coach has something to say (every ~5 s, or at once for an injury).
+                # None on almost every frame; {"text", "kind", "urgent", "source",
+                # "id", "ttl"} when the coach has a line to say (voice_coach.py).
                 "voiceCue": voice_cue,
             }
 

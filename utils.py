@@ -12,16 +12,15 @@ import time
 
 from pose_math import calculate_angle  # noqa: F401  (re-exported for compatibility)
 
-_last_spoken_at = 0.0
-SPEAK_COOLDOWN_SECONDS = 2.5
-
 # Set once if the audio backend turns out to be unavailable, so a missing gTTS
 # or playsound install fails quietly the first time instead of printing a thread
 # traceback every few seconds for the whole workout.
 _audio_disabled = False
 
 
-def _play_audio_in_background(text):
+def _play_audio(text):
+    """Synthesise and play one sentence. BLOCKS until playback has finished -
+    that is how the speaker below knows when the sentence is over."""
     global _audio_disabled
     filename = None
     try:
@@ -47,13 +46,52 @@ def _play_audio_in_background(text):
                 pass
 
 
-def speak(text, force=False):
-    """voice_coach.VoiceCoach decides when to talk; the cooldown is only a
-    safety net. force=True (urgent injury cues) bypasses it."""
-    global _last_spoken_at
+class _PacedSpeaker:
+    """Plays one sentence at a time on a background thread, with the same
+    pacing rules as the browser (voice_coach.SpeechQueue): finish the current
+    line, pause ~1 s, keep at most one line waiting, and drop a line that has
+    waited too long instead of playing it late.
+
+    One difference from the browser: playsound cannot be stopped part-way, so
+    an urgent (injury) line does not cut the current sentence off - it skips
+    the pause and plays the moment the current sentence ends.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._queue = None
+        self._thread = None
+
+    def say(self, text, urgent=False):
+        with self._lock:
+            if self._queue is None:
+                # Imported here, not at module level: the test suite and
+                # server.py import this module for its maths only.
+                from voice_coach import SpeechQueue
+                self._queue = SpeechQueue()
+            self._queue.offer({"text": text, "urgent": urgent})
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, daemon=True)
+                self._thread.start()
+
+    def _run(self):
+        while not _audio_disabled:
+            with self._lock:
+                cue = self._queue.poll()
+            if cue is None:
+                time.sleep(0.05)
+                continue
+            _play_audio(cue["text"])
+            with self._lock:
+                self._queue.finished()
+
+
+_speaker = _PacedSpeaker()
+
+
+def speak(text, urgent=False):
+    """Say one coaching line. voice_coach.VoiceCoach decides WHAT and WHEN;
+    this only makes sure lines never talk over each other."""
     if not text or _audio_disabled:
         return
-    if not force and time.time() - _last_spoken_at < SPEAK_COOLDOWN_SECONDS:
-        return
-    _last_spoken_at = time.time()
-    threading.Thread(target=_play_audio_in_background, args=(text,), daemon=True).start()
+    _speaker.say(text, urgent=urgent)

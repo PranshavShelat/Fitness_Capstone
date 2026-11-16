@@ -33,6 +33,106 @@ const DEFAULT_REP_BASED = DEFAULT_EXERCISES
   .map(ex => ex.id)
   .filter(id => id !== "PLANK" && id !== "TWIST");
 
+// Voice coaching. Calm trainer, not an announcer: slightly slower than normal
+// speech and below full volume.
+const SPEECH_RATE = 0.95;
+const SPEECH_VOLUME = 0.8;
+// Pause after one sentence ends before the next may start.
+const SPEECH_GAP_MS = 1000;
+// How long a waiting line may wait if the server did not say (cue.ttl).
+const SPEECH_DEFAULT_TTL_S = 3;
+// How often to re-check whether the current sentence has finished.
+const SPEECH_POLL_MS = 150;
+// speak() is asynchronous: for this long after calling it, treat the engine as
+// busy even if it has not reported that it started yet.
+const SPEECH_START_GRACE_MS = 500;
+
+// Speaks the cues chosen by the server's VoiceCoach (voice_coach.py). The
+// server decides WHAT to say and roughly when; this makes sure it is said well,
+// against what the speech engine is REALLY doing (the server can only estimate
+// how long a sentence takes):
+//   - a sentence that is playing is never cut off, except by an urgent
+//     (injury) cue - the only place speechSynthesis.cancel() is used
+//   - after a sentence ends there is a ~1 s pause before the next one
+//   - at most ONE line waits; a newer line replaces it, and a line that has
+//     waited past its ttl (~3 s) is dropped rather than played late
+// Same rules as SpeechQueue in voice_coach.py.
+function createCoachSpeaker(getVoice, isEnabled) {
+  const synth = window.speechSynthesis;
+  const s = { pending: null, timer: null, current: null, startedAt: 0, endedAt: -1e9 };
+
+  function start(cue) {
+    const utterance = new SpeechSynthesisUtterance(cue.text);
+    const voice = getVoice();
+    if (voice) utterance.voice = voice;
+    utterance.rate = SPEECH_RATE;
+    utterance.volume = SPEECH_VOLUME;
+    utterance.pitch = 1.0;
+    const done = () => {
+      // A cancelled utterance reports its end late; ignore it once a newer
+      // one has taken over.
+      if (s.current !== utterance) return;
+      s.current = null;
+      s.endedAt = performance.now();
+      pump();
+    };
+    utterance.onend = done;
+    utterance.onerror = done;
+    s.current = utterance;
+    s.startedAt = performance.now();
+    synth.speak(utterance);
+  }
+
+  function pump() {
+    clearTimeout(s.timer);
+    s.timer = null;
+    if (!s.pending) return;
+    const now = performance.now();
+    if (!isEnabled() || now > s.pending.expiresAt) {
+      s.pending = null;
+      return;
+    }
+    // The engine's own flags are the authority. `current` covers the instant
+    // between speak() and the engine reporting that it has started, and is
+    // not trusted for long in case an end event never arrives.
+    const busy = synth.speaking || synth.pending
+      || (s.current !== null && now - s.startedAt < SPEECH_START_GRACE_MS);
+    if (!busy && s.current !== null) {
+      s.current = null;
+      s.endedAt = now;
+    }
+    const wait = busy ? SPEECH_POLL_MS : s.endedAt + SPEECH_GAP_MS - now;
+    if (wait <= 0) {
+      const { cue } = s.pending;
+      s.pending = null;
+      start(cue);
+      return;
+    }
+    s.timer = setTimeout(pump, Math.min(wait, SPEECH_POLL_MS));
+  }
+
+  function speak(cue) {
+    if (!synth || !isEnabled() || !cue?.text) return;
+    if (cue.urgent) {
+      // Injury risk: say it now, even mid-sentence.
+      s.pending = null;
+      synth.cancel();
+      start(cue);
+      return;
+    }
+    const ttlMs = (typeof cue.ttl === 'number' ? cue.ttl : SPEECH_DEFAULT_TTL_S) * 1000;
+    s.pending = { cue, expiresAt: performance.now() + ttlMs };
+    pump();
+  }
+
+  function dispose() {
+    clearTimeout(s.timer);
+    s.pending = null;
+  }
+
+  return { speak, dispose };
+}
+
 function formatDuration(totalSeconds) {
   const m = Math.floor(totalSeconds / 60);
   const s = totalSeconds % 60;
@@ -152,40 +252,41 @@ function WorkoutView({ onExit }) {
   useEffect(() => { voiceEnabledRef.current = isVoiceEnabled; }, [isVoiceEnabled]);
   useEffect(() => { sessionActiveRef.current = sessionActive; }, [sessionActive]);
 
-  // Voices load asynchronously and vary by OS; pick a natural-sounding one once available
-  // instead of leaving it to whatever default the browser happens to fall back to.
+  // Voices load asynchronously and vary by OS; pick the best installed English
+  // voice once they are available, instead of whatever the browser defaults to.
+  // Order: the high-quality downloadable voices ("Natural" on Edge, "Premium" /
+  // "Enhanced" on macOS and iOS), then Google's US voice, then any English one.
   useEffect(() => {
+    const synth = window.speechSynthesis;
+    if (!synth) return;
+    const isEnglish = (v) => /^en([-_]|$)/i.test(v.lang || '');
     const pickVoice = () => {
-      const voices = window.speechSynthesis.getVoices();
-      if (voices.length === 0) return;
+      const english = synth.getVoices().filter(isEnglish);
+      if (english.length === 0) return;
+      const byName = (pattern) => english.find(v => pattern.test(v.name));
       preferredVoiceRef.current =
-        voices.find(v => /Samantha|Ava|Zoe|Google US English/i.test(v.name) && v.lang.startsWith('en')) ||
-        voices.find(v => v.localService && v.lang.startsWith('en')) ||
-        voices.find(v => v.lang.startsWith('en')) ||
-        voices[0];
+        byName(/natural/i) ||
+        byName(/premium/i) ||
+        byName(/enhanced/i) ||
+        byName(/Google US English/i) ||
+        english.find(v => /^en[-_]US$/i.test(v.lang)) ||
+        english[0];
     };
     pickVoice();
-    window.speechSynthesis.onvoiceschanged = pickVoice;
-    return () => { window.speechSynthesis.onvoiceschanged = null; };
+    synth.addEventListener('voiceschanged', pickVoice);
+    return () => synth.removeEventListener('voiceschanged', pickVoice);
   }, []);
 
-  // Speaks a cue chosen by the server's VoiceCoach (voice_coach.py). The server
-  // already decides WHEN to talk (one cue per 5 s window, or at once for an
-  // injury), so there is no per-frame debouncing here any more.
-  const speakCue = (cue) => {
-    if (!voiceEnabledRef.current || !cue?.text) return;
-    const text = cue.text;
-
-    // Cues are >= 2.5 s apart, so normally nothing is still speaking. If it is,
-    // an urgent (injury) cue interrupts; anything else waits its turn.
-    if (cue.urgent) window.speechSynthesis.cancel();
-
-    const utterance = new SpeechSynthesisUtterance(text);
-    if (preferredVoiceRef.current) utterance.voice = preferredVoiceRef.current;
-    utterance.rate = 1.05;
-    utterance.pitch = 1.0;
-    window.speechSynthesis.speak(utterance);
-  };
+  // Speaks the cues chosen by the server's VoiceCoach - see createCoachSpeaker.
+  const speakerRef = useRef(null);
+  useEffect(() => {
+    const speaker = createCoachSpeaker(
+      () => preferredVoiceRef.current,
+      () => voiceEnabledRef.current,
+    );
+    speakerRef.current = speaker;
+    return () => speaker.dispose();
+  }, []);
 
   const startWorkout = () => {
     const newSessionId = crypto.randomUUID();
@@ -284,9 +385,9 @@ function WorkoutView({ onExit }) {
         if (data.mode !== undefined && data.mode !== modeRef.current) return;
 
         // On-screen text stays live per frame; the VOICE only speaks the
-        // coach's windowed cue.
+        // coach's occasional cue (silent on almost every frame).
         if (data.feedback) setFeedback(data.feedback);
-        if (data.voiceCue && sessionActiveRef.current) speakCue(data.voiceCue);
+        if (data.voiceCue && sessionActiveRef.current) speakerRef.current?.speak(data.voiceCue);
         if (data.telemetry) setTelemetry(data.telemetry);
         if (data.color) setColor(data.color);
 
@@ -554,7 +655,7 @@ function WorkoutView({ onExit }) {
             <div className="flex items-center justify-between">
               <div>
                 <span className="text-sm font-medium text-ink">Voice coaching</span>
-                <p className="text-xs text-muted">Speaks a tip every few seconds</p>
+                <p className="text-xs text-muted">Speaks up only when your form needs it</p>
               </div>
               <button
                 onClick={() => setIsVoiceEnabled(!isVoiceEnabled)}
