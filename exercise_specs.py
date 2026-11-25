@@ -15,7 +15,7 @@ from injury_knowledge import MISHAP_EXPLANATIONS
 from pose_math import (
     angle, asymmetry, bilateral_angle, bilateral_y_diff, binned_deviation,
     calculate_angle, gap, hand_spread, hand_spread_value, lean, midpoint_lean, running_extreme, side_angle,
-    smoothed, torso_length, visibility, width_ratio, x_gap, y_diff, z_diff,
+    min_visibility, smoothed, torso_length, visibility, width_ratio, x_gap, y_diff, z_diff,
 )
 from spec_framework import GREEN, ORANGE, RED, WHITE, YELLOW, ExerciseSpec, RepPhase, Rule
 
@@ -593,7 +593,11 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
                 # taking load through the joint instead of the forearm.
                 "wrist_stack": x_gap("wrist", "elbow"),
                 "asym": asymmetry(*ARM),
-                "both_arms": visibility("r_elbow", "l_elbow", "r_wrist", "l_wrist"),
+                # EVERY arm joint must be seen, not their average: on
+                # Decline bench press.csv the far elbow sits at 0.18 but the
+                # mean of the four still reached 0.64, so a real arm was
+                # compared with a guessed one on 35% of correct-form frames.
+                "both_arms": min_visibility("r_elbow", "l_elbow", "r_wrist", "l_wrist"),
             },
             rep=RepPhase(
                 rest_when=lambda M, P: M["elbow"] > P["REST_THR"],

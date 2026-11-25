@@ -179,6 +179,13 @@ def analyze(spec, landmarks, state):
         side = pick_side(landmarks, list(spec.reads))
         if spec.robust:
             current = state.get("side") or side
+            # A near-tie (sides within 0.05) is no evidence for EITHER side, so
+            # it keeps the current one. pick_side's tie answer is its default
+            # ("r"); counted as a vote, five near-ties in a row on a plank
+            # (frames 1-5 of Plank.csv, left slightly better every time) forced
+            # a switch to the far, mis-tracked right side, whose hip read
+            # 66-77 deg on a body that was level.
+            side = pick_side(landmarks, list(spec.reads), default=current)
             if side != current:
                 S["_side_votes"] = S.get("_side_votes", 0) + 1
                 if S["_side_votes"] >= SIDE_SWITCH_FRAMES:

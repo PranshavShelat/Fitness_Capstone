@@ -244,6 +244,13 @@ def visibility(*names):
     return lambda L, M, S, P: L.mean_visibility(list(names))
 
 
+def min_visibility(*names):
+    """Visibility of the LEAST visible of these landmarks. Use this, not the
+    mean, when every one of them must really be seen: a mean lets clearly
+    visible joints carry a hidden one."""
+    return lambda L, M, S, P: float(min(L.v(n) for n in names))
+
+
 def smoothed(key, inner, alpha=0.8):
     """Exponential moving average of another metric, persisted in session state.
     new = alpha*previous + (1-alpha)*raw, matching the original squat back-angle
