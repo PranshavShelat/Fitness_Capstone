@@ -153,6 +153,9 @@ class ExerciseSpec:
     # True when a set naturally begins in the worked stage (see check 4).
     starts_in_work: bool = False
     calibration_notes: str = ""
+    # The calibration.Calibration records behind this spec's thresholds (side
+    # used, visibility on both sides, range of motion, label, value).
+    calibrations: list = field(default_factory=list)
     # Draft specs stay defined but are not offered in the UI or routed by the
     # server until they have been tuned and validated against their recording.
     enabled: bool = True

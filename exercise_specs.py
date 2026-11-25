@@ -170,13 +170,19 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
     def vis(threshold):
         return threshold if gates else 0.0
 
+    # Every Calibration made, by recording - each spec calibrates only from its
+    # own GOLDEN_CSV recording, so this maps straight onto spec.calibrations.
+    cal_log = {}
+
     def cal(*args, **kwargs):
         """calibrate_angle with this build's side and validation policy applied."""
         kwargs.setdefault("side", calib_side)
         if not validate:
             kwargs["min_visibility"] = 0.0
             kwargs["min_range"] = 0.0
-        return calibrate_angle(*args, **kwargs)
+        result = calibrate_angle(*args, **kwargs)
+        cal_log.setdefault(args[0], []).append(result)
+        return result
 
     specs = {}
 
@@ -555,6 +561,7 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             csv,
             phase=lambda L: calculate_angle(L.p("shoulder"), L.p("elbow"), L.p("wrist")),
             value=lambda L: calculate_angle(L.p("hip"), L.p("shoulder"), L.p("elbow")),
+            names=("shoulder", "elbow", "wrist", "hip"),
         )
         return ExerciseSpec(
             id=spec_id, name=name, reads=("shoulder", "elbow", "wrist", "hip"),
@@ -1045,6 +1052,7 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
     # The parity build (gates=False) reproduces the original engine exactly, so
     # it also switches off the webcam-robustness checks in spec_framework.
     for spec_id, spec in specs.items():
+        spec.calibrations = cal_log.get(GOLDEN_CSV[spec_id], [])
         if not original_order:
             spec.rules = injury_first(spec.rules)
         spec.robust = gates
