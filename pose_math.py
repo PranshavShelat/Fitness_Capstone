@@ -216,6 +216,30 @@ def asymmetry(a, b, c):
     return fn
 
 
+def torso_length(L):
+    """2D distance from the hip midpoint to the shoulder midpoint - a body
+    length that does not change during arm movements, used to normalise
+    distances so they do not depend on how far the user is from the camera."""
+    sx = (L.x("l_shoulder") + L.x("r_shoulder")) / 2
+    sy = (L.y("l_shoulder") + L.y("r_shoulder")) / 2
+    hx = (L.x("l_hip") + L.x("r_hip")) / 2
+    hy = (L.y("l_hip") + L.y("r_hip")) / 2
+    return float(np.hypot(sx - hx, sy - hy))
+
+
+def hand_spread_value(L):
+    """Horizontal distance between the two wrists, in torso lengths. A chest
+    fly is horizontal adduction: from the front or at an angle it shows up in
+    the image as the hands moving apart and together, not as a change in any
+    single joint angle."""
+    t = torso_length(L)
+    return abs(L.x("l_wrist") - L.x("r_wrist")) / t if t > 1e-6 else 0.0
+
+
+def hand_spread():
+    return lambda L, M, S, P: hand_spread_value(L)
+
+
 def visibility(*names):
     return lambda L, M, S, P: L.mean_visibility(list(names))
 

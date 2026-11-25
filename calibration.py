@@ -208,6 +208,63 @@ def calibrate_angle(csv_name, a, b, c, mode, fallback, side=None,
                        derived=value, **evidence)
 
 
+def calibrate_metric(csv_name, fn, mode, fallback, joints, min_range, scale=None, scale_tol=0.20,
+                     min_visibility=MIN_LANDMARK_VISIBILITY, tol_frac=0.10, plausible=None):
+    """calibrate_angle for a metric that is not a joint angle (e.g. a distance
+    ratio), with the same three acceptance checks and the same labels.
+
+    fn(L) -> float over a frame's Landmarks. joints are EXPLICITLY sided
+    landmark names ("l_wrist", "r_wrist", ...) whose mean visibility must reach
+    min_visibility. scale(L) -> float is the length the metric is normalised
+    by; frames whose scale is more than scale_tol away from the recording's
+    median are tracking glitches and are dropped before anything is measured
+    (the role the 20-180 deg window plays for angles).
+    Flexion/extension use the mean of the values within tol_frac of the
+    observed range from the extreme - the ratio equivalent of "within 10 deg".
+    """
+    frames = read_frames(os.path.join(GOLDEN_DIR, csv_name)) if csv_name else []
+    evidence = dict(frames=len(frames), side="both", joints=tuple(joints), mode=mode)
+    if not frames:
+        return Calibration(fallback, "fallback", f"no usable recording at {csv_name}", **evidence)
+    L = [Landmarks(f, "r") for f in frames]
+    vis = float(np.mean([l.mean_visibility(list(joints)) for l in L]))
+    evidence.update(vis_l=float(np.mean([l.mean_visibility([j for j in joints if j.startswith("l_")])
+                                         for l in L])),
+                    vis_r=float(np.mean([l.mean_visibility([j for j in joints if j.startswith("r_")])
+                                         for l in L])))
+    if scale is not None:
+        med = float(np.median([scale(l) for l in L]))
+        L = [l for l in L if abs(scale(l) - med) <= scale_tol * med]
+    values = [fn(l) for l in L]
+    if len(values) < 20:
+        return Calibration(fallback, "fallback", f"too few clean frames ({len(values)} < 20)",
+                           0.0, vis, **evidence)
+    observed_range = float(max(values) - min(values))
+    if vis < min_visibility:
+        return Calibration(fallback, "fallback",
+                           f"joints not visible in recording (mean visibility {vis:.2f} < "
+                           f"{min_visibility:.2f})", observed_range, vis, **evidence)
+    if mode != "static" and observed_range < min_range:
+        return Calibration(fallback, "fallback",
+                           f"metric barely moves in recording (range {observed_range:.2f} < "
+                           f"{min_range:.2f})", observed_range, vis, **evidence)
+    tol = tol_frac * observed_range
+    if mode == "flexion":
+        value = float(np.mean([v for v in values if v < min(values) + tol]))
+    elif mode == "extension":
+        value = float(np.mean([v for v in values if v > max(values) - tol]))
+    else:
+        value = float(np.mean(values))
+    if plausible and not (plausible[0] <= value <= plausible[1]):
+        clamped = min(max(value, plausible[0]), plausible[1])
+        return Calibration(clamped, "clamped",
+                           f"derived {value:.2f} is outside the plausible {plausible[0]:.2f}-"
+                           f"{plausible[1]:.2f} window; clamped to {clamped:.2f}",
+                           observed_range, vis, derived=value, **evidence)
+    return Calibration(value, "golden", "derived from recording", observed_range, vis,
+                       derived=value, **evidence)
+
+
 def measure_visibility(csv_name, names):
     """Mean visibility of a set of landmarks across a recording - used to set a
     realistic per-exercise visibility gate rather than one global guess."""

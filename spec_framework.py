@@ -71,7 +71,8 @@ def _hidden(L, name):
 def _joint_names(names):
     out = []
     for n in names:
-        pretty = _PRETTY_JOINT.get(n, n.replace("_", " "))
+        base = n[2:] if n[:2] in ("l_", "r_") else n     # "l_wrist" -> "wrist"
+        pretty = _PRETTY_JOINT.get(base, base.replace("_", " "))
         if pretty not in out:
             out.append(pretty)
     return out

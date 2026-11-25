@@ -10,12 +10,12 @@ wins, so anything that carries genuine injury risk is listed above anything that
 is merely coaching depth or tempo; otherwise a dangerous position gets masked by
 a benign "go lower" message on the same frame.
 """
-from calibration import build_phase_reference, calibrate_angle, measure_visibility
+from calibration import build_phase_reference, calibrate_angle, calibrate_metric, measure_visibility
 from injury_knowledge import MISHAP_EXPLANATIONS
 from pose_math import (
     angle, asymmetry, bilateral_angle, bilateral_y_diff, binned_deviation,
-    calculate_angle, gap, lean, midpoint_lean, running_extreme, side_angle,
-    smoothed, visibility, width_ratio, x_gap, y_diff, z_diff,
+    calculate_angle, gap, hand_spread, hand_spread_value, lean, midpoint_lean, running_extreme, side_angle,
+    smoothed, torso_length, visibility, width_ratio, x_gap, y_diff, z_diff,
 )
 from spec_framework import GREEN, ORANGE, RED, WHITE, YELLOW, ExerciseSpec, RepPhase, Rule
 
@@ -53,7 +53,10 @@ CRITICAL_JOINTS = {
     "PULLUP": ("shoulder", "elbow", "wrist"), "BICEP": ("shoulder", "elbow", "wrist"),
     "HAMMER": ("shoulder", "elbow", "wrist"), "PRESS": ("shoulder", "elbow", "wrist"),
     "PULLDOWN": ("shoulder", "elbow", "wrist"),
+    # The fly counts reps on hand spread, which needs BOTH hands and the torso.
+    "FLY": ("l_wrist", "r_wrist", "l_shoulder", "r_shoulder", "l_hip", "r_hip"),
 }
+FLY_SPREAD_JOINTS = CRITICAL_JOINTS["FLY"]
 LEG = ("hip", "knee", "ankle")
 
 
@@ -181,6 +184,15 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             kwargs["min_visibility"] = 0.0
             kwargs["min_range"] = 0.0
         result = calibrate_angle(*args, **kwargs)
+        cal_log.setdefault(args[0], []).append(result)
+        return result
+
+    def cal_metric(*args, **kwargs):
+        """calibrate_metric (non-angle metrics) under the same policy."""
+        if not validate:
+            kwargs["min_visibility"] = 0.0
+            kwargs["min_range"] = 0.0
+        result = calibrate_metric(*args, **kwargs)
         cal_log.setdefault(args[0], []).append(result)
         return result
 
@@ -622,38 +634,55 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
     # while the shoulder opens and closes. Both failure modes are measurable -
     # opening too far (anterior capsule stretched under load) and letting the
     # elbow bend and straighten (the movement has silently become a press).
+    #
+    # Reps are counted on HAND SPREAD (wrist-to-wrist distance in torso
+    # lengths), not on the hip-shoulder-elbow angle. A fly is horizontal
+    # adduction; seen from the front or at an angle (as in Chest fly
+    # machine.csv) it is the hands coming together, while the
+    # hip-shoulder-elbow angle - the arm's elevation in the image plane -
+    # barely changes and its extremes are tracking noise. Counted on that
+    # angle, the reference recording's one clean open -> closed -> open cycle
+    # (spread 0.80 -> 0.10 -> 0.85) produced 0 reps: its "open" target (95 deg)
+    # came from frame 0 alone and was never reached again.
     # ==================================================================
     fly_open = cal("Chest fly machine.csv", "hip", "shoulder", "elbow", "extension", 80, min_range=50,
                    plausible=(55, 100))
-    fly_close = cal("Chest fly machine.csv", "hip", "shoulder", "elbow", "flexion", 15, min_range=50,
-                    plausible=(0, 45))
-    src, note = _src(fly_open, fly_close)
+    spread_open = cal_metric("Chest fly machine.csv", hand_spread_value, "extension", 0.9,
+                             FLY_SPREAD_JOINTS, min_range=0.4, scale=torso_length)
+    spread_closed = cal_metric("Chest fly machine.csv", hand_spread_value, "flexion", 0.15,
+                               FLY_SPREAD_JOINTS, min_range=0.4, scale=torso_length)
+    fly_work, fly_rest = rom_thresholds(float(spread_closed), float(spread_open))
+    src, note = _src(spread_open, spread_closed)
     specs["FLY"] = ExerciseSpec(
         id="FLY", name="Chest Fly Machine", reads=("shoulder", "elbow", "wrist", "hip"),
         side=side, min_visibility=vis(0.40),
-        calibration_source=src, calibration_notes=note or f"open {float(fly_open):.0f} deg",
-        params={"OPEN": float(fly_open), "CLOSE": float(fly_close), "BUFFER": 15,
+        calibration_source=src,
+        calibration_notes=note or (f"hand spread {float(spread_closed):.2f}-{float(spread_open):.2f} "
+                                   "torso lengths"),
+        params={"SPREAD_OPEN": float(spread_open), "SPREAD_CLOSED": float(spread_closed),
+                "WORK_THR": fly_work, "REST_THR": fly_rest,
                 "OVER_STRETCH": min(float(fly_open) + 15, 95), "ELBOW_MIN": 120, "ELBOW_MAX": 178},
         metrics={
             "open": angle("hip", "shoulder", "elbow"),
             "elbow": angle("shoulder", "elbow", "wrist"),
+            "spread": hand_spread(),
         },
         rep=RepPhase(
-            rest_when=lambda M, P: M["open"] > P["OPEN"] - P["BUFFER"],
-            work_when=lambda M, P: M["open"] < P["CLOSE"] + P["BUFFER"],
+            rest_when=lambda M, P: M["spread"] > P["REST_THR"],
+            work_when=lambda M, P: M["spread"] < P["WORK_THR"],
             rest_stage="OPEN", work_stage="CLOSED", require_prev=True, initial="OPEN",
         ),
         rules=[
             Rule(lambda M, P: M["open"] > P["OVER_STRETCH"],
                  "TOO WIDE (SHOULDER CAPSULE STRAIN)", RED),
             Rule(lambda M, P: M["elbow"] < P["ELBOW_MIN"], "DON'T BEND ARMS (HOLD THE ARC)", ORANGE),
-            Rule(lambda M, P: M["open"] > P["CLOSE"] + P["BUFFER"] and M["_stage"] == "CLOSED",
+            Rule(lambda M, P: M["spread"] > P["WORK_THR"] and M["_stage"] == "CLOSED",
                  "OPEN SLOWLY, CONTROL THE STRETCH", YELLOW),
-            Rule(lambda M, P: M["open"] > P["CLOSE"] + P["BUFFER"], "SQUEEZE CHEST TOGETHER", ORANGE),
+            Rule(lambda M, P: M["spread"] > P["WORK_THR"], "SQUEEZE CHEST TOGETHER", ORANGE),
         ],
         default=("PERFECT SQUEEZE", GREEN),
         telemetry=[
-            lambda M, P: f"Arm Open: {int(M['open'])} (Max safe: {int(P['OVER_STRETCH'])})",
+            lambda M, P: f"Hand spread: {M['spread']:.2f} (Squeeze below {P['WORK_THR']:.2f})",
             lambda M, P: f"Elbow Bend: {int(M['elbow'])} (hold ~{int(P['ELBOW_MIN'])}+)",
         ],
     )
