@@ -146,30 +146,10 @@ MISHAP_EXPLANATIONS = {
             _SRC_HIP, _SRC_PROGRESS,
         ],
     },
-    "TOO DEEP (SPINE RISK)": {
-        "label": "Squatting Too Deep (Lower Back Rounding)",
-        "evidence": "research",
-        "explanation": (
-            "You went so low that your hips tucked under at the bottom and your lower back "
-            "rounded. Bending your spine again and again while it carries weight is how the discs "
-            "in your back (the cushions between the bones) can get injured. Lab studies on spines "
-            "have shown that this kind of repeated bending under load can damage those discs."
-        ),
-        "prevention": {
-            "fix": "Only go down as far as you can while keeping your lower back flat. For most "
-                   "people that is around where the thighs are level with the floor. Tighten your "
-                   "stomach muscles before each rep and keep your chest up.",
-            "drill": _CORE,
-            "progression": "Practise your full depth with a light weight first, and only go lower "
-                           "once your back stays flat. " + _PROGRESS,
-        },
-        "sources": [
-            ("CALLAGHAN2001", "lab study on spines (animal model)"),
-            ("SCHOENFELD2010", "squat injuries from poor technique"),
-            ("FM722", "p. 9-56, squat to thighs level with the floor"),
-            _SRC_CORE, _SRC_PROGRESS,
-        ],
-    },
+    # Squat depth ("TOO DEEP (SPINE RISK)" in the original engine) is NOT here:
+    # the lower-back rounding it was meant to catch cannot be seen by one 2D
+    # camera, so it is a technique cue (exercise_specs.SQUAT_TOO_DEEP_CUE) and
+    # its advice lives in the squat form guide (form_reference.GUIDE["Squats"]).
     "DANGER: FORWARD LEAN": {
         "label": "Leaning Too Far Forward (Squat)",
         "evidence": "guideline",
@@ -560,6 +540,13 @@ GENERAL_PREVENTION = [
     ("If you have hurt a body part before, it is more likely to get hurt again, so build that "
      "area up more slowly.", "HHS_PAG", "p. 89 and 91"),
 ]
+
+
+# The ORIGINAL engine's injury classification, for legacy comparisons only
+# (tests that report "original engine vs current" numbers). The original engine
+# logged squat depth as "TOO DEEP (SPINE RISK)"; the current one does not log
+# squat depth at all. Never used by the server.
+LEGACY_INJURY_MESSAGES = frozenset(MISHAP_EXPLANATIONS) | {"TOO DEEP (SPINE RISK)"}
 
 
 def _validate():

@@ -103,7 +103,7 @@ LOWER = ("LOWER ARMS", YELLOW)
 BENT = "STRAIGHTEN ARMS (TOO BENT)"            # technique fault
 BACK = "KEEP LOWER BACK PRESSED DOWN"          # technique fault, long sentences
 CAVE = "KNEES CAVING IN! (PUSH OUT)"           # injury fault
-DEEP = "TOO DEEP (SPINE RISK)"                 # injury fault
+DEEP = "TOO DEEP - COME UP A LITTLE"           # squat depth: technique fault, not injury
 GATE = ("STEP BACK - CAN'T SEE YOUR KNEES / FEET", YELLOW)
 
 
@@ -304,6 +304,20 @@ def rule_checks():
           cues and cues[0][1]["urgent"] and cues[0][0] < ends, (t0, ends, cues))
     check("...but never within 2.5 s of the previous line starting",
           cues and cues[0][0] - t0 >= vc.URGENT_MIN_GAP_SECONDS - EPS, (t0, cues))
+
+    # --- squat depth is a technique cue, never an injury interrupt ---------
+    check("squat depth is classified as a technique fault, not an injury",
+          vc.classify(DEEP, YELLOW) == vc.TECHNIQUE and DEEP not in MISHAP_EXPLANATIONS)
+    c = new_coach()
+    cues = run(c, [RAISE] * 20 + [(DEEP, YELLOW)] * 400)          # held 13 s, no rep completes
+    check("squat depth held mid-rep -> no interrupt, spoken once as 'stuck' at ~3 s",
+          len(cues) == 1 and not cues[0][1]["urgent"] and cues[0][1]["kind"] == "form"
+          and abs(cues[0][0] - (20 / FPS + vc.STUCK_SECONDS)) < 0.15, cues)
+    c = new_coach()
+    cues = run(c, bad(DEEP, color=YELLOW))
+    check("squat depth confirmed in a rep -> one technique correction as the rep ends",
+          len(cues) == 1 and cues[0][1]["kind"] == "form" and not cues[0][1]["urgent"]
+          and abs(cues[0][0] - 45 / FPS) < 0.05, cues)
 
     # --- 5. stuck mid-rep ---------------------------------------------------
     print("\nStuck mid-rep, camera, holds")

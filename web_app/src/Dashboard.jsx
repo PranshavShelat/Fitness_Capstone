@@ -936,6 +936,7 @@ function FormGuidePanel({ entry, loaded }) {
       <GuideList title="Do it" items={entry.execution} numbered />
       <p className="text-sm text-ink"><span className="text-muted">Breathing: </span>{entry.breathing}</p>
       <GuideList title="Avoid" items={entry.mistakes} />
+      {entry.tips && entry.tips.length > 0 && <GuideList title="Technique tips" items={entry.tips} />}
       {entry.checkpoints && entry.checkpoints.length > 0 && (
         <details className="text-xs text-muted">
           <summary className="cursor-pointer hover:text-ink">For the curious: what the camera checks</summary>

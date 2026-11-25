@@ -53,8 +53,23 @@ GUIDE = {
             "Going so deep the hips tuck under and the lower back rounds",
             "Chest dropping so the hips rise first",
         ],
+        # Squat depth is coached, not logged as an injury: the camera sees how
+        # deep you went (knee angle), not whether your lower back rounded. This
+        # is the advice the old "TOO DEEP (SPINE RISK)" fault used to carry.
+        "technique_tips": [
+            "Depth: only go down as far as you can while keeping your lower back flat. For most "
+            "people that is around where the thighs are level with the floor.",
+            "If your hips tuck under at the bottom, stop a little higher. Bending the spine again "
+            "and again while it carries weight is linked to damage to the discs in the back.",
+            "Tighten your stomach muscles before each rep and keep your chest up. Practise your "
+            "full depth with a light weight first, and add weight in small steps.",
+        ],
         "sources": [("FM722", "p. 8-8, squat check points"),
-                    ("FM722", "p. 9-56, squat to thighs level with the floor")],
+                    ("FM722", "p. 9-56, squat to thighs level with the floor"),
+                    ("SCHOENFELD2010", "squat injuries from poor technique"),
+                    ("CALLAGHAN2001", "lab study on repeated spine bending under load (animal model)"),
+                    ("FM722", "p. 6-11 to 6-14, 4 for the core"),
+                    ("HHS_PAG", "p. 90, increase activity gradually")],
     },
     "Planks": {
         "mode": "PLANK",
@@ -528,10 +543,6 @@ FAULT_MEASURES = {
         "metric": "knee_ratio", "worst": "min", "what": "Knee width (as % of hip width)", "pct": True,
         "limit": lambda P: (P["KNEE_WIDTH_RATIO"], f"at least {P['KNEE_WIDTH_RATIO'] * 100:.0f}%"),
     },
-    "TOO DEEP (SPINE RISK)": {
-        "metric": "leg", "worst": "min", "what": "Knee angle at the bottom",
-        "limit": lambda P: (P["BUF_MIN"], f"not below {_d(P['BUF_MIN'])} (target about {_d(P['TARGET'])})"),
-    },
     "DANGER: FORWARD LEAN": {
         "metric": "back", "worst": "max", "what": "Upper-body lean from vertical",
         "limit": lambda P: (P["BACK_WARNING_MAX"], f"under {_d(P['BACK_WARNING_MAX'])} (ideal under {_d(P['BACK_PERFECT_MAX'])})"),
@@ -609,7 +620,6 @@ def fault_metric(mode, message):
 # {how} becomes "a little" or "much" depending on how far past the limit they went.
 PLAIN = {
     "KNEES CAVING IN! (PUSH OUT)": "Your knees came {how} too close together.",
-    "TOO DEEP (SPINE RISK)": "You went {how} too low for your lower back.",
     "DANGER: FORWARD LEAN": "Your upper body tipped {how} too far forward.",
     "STRAIGHTEN HIPS": "Your hips dropped {how} too low, out of a straight line.",
     "TOO DEEP (SHOULDER RISK)": "You went {how} too low for your shoulders.",
@@ -681,6 +691,7 @@ def guide_payload():
             "execution": g["execution"],
             "breathing": g["breathing"],
             "mistakes": g["mistakes"],
+            "tips": g.get("technique_tips", []),
             "checkpoints": checkpoints(g["mode"]) if tracked else [],
             "sources": source_lines(g),
             "video": video_url(name),
@@ -718,7 +729,8 @@ def _validate():
             assert key in g, f"{name}: missing {key}"
         for key, _loc in g["sources"]:
             assert key in SOURCES, f"{name}: unknown source {key}"
-        texts = [g["muscles"], g["breathing"], *g["setup"], *g["execution"], *g["mistakes"]]
+        texts = [g["muscles"], g["breathing"], *g["setup"], *g["execution"], *g["mistakes"],
+                 *g.get("technique_tips", [])]
         assert all(t.isascii() for t in texts), f"{name}: non-ASCII text would break the PDF font"
     assert set(VIDEO_SLUGS) == set(GUIDE), "every exercise needs a MuscleWiki video"
     for msg in FAULT_MEASURES:

@@ -176,6 +176,9 @@ NOMINAL_FRAME_SECONDS = 1 / 30
 # "GO LOWER" - which appear on every good rep on the way to the target - these
 # only appear when the athlete is actually doing something wrong.
 TECHNIQUE_FAULTS = {
+    # Squat depth: coached, not an injury interrupt - one camera cannot see the
+    # lower-back rounding the original "TOO DEEP (SPINE RISK)" claimed.
+    "TOO DEEP - COME UP A LITTLE",
     "STRAIGHTEN ARMS (TOO BENT)", "STRAIGHTEN KNEES", "SITTING TOO FAR BACK",
     "KNEES BENDING - HINGE, DON'T SQUAT", "MOVE YOUR FEET (SHINS SHOULD BE VERTICAL)",
     "HIPS LIFTING OFF THE SEAT", "KEEP LOWER BACK PRESSED DOWN", "STRAIGHTEN YOUR LEGS",
@@ -192,7 +195,7 @@ TECHNIQUE_FAULTS = {
 _BOTH_ARMS = ("l_shoulder", "r_shoulder", "l_elbow", "r_elbow", "l_wrist", "r_wrist")
 FAULT_JOINTS = {
     "KNEES CAVING IN! (PUSH OUT)": ("l_knee", "r_knee", "l_hip", "r_hip"),
-    "TOO DEEP (SPINE RISK)": ("hip", "knee", "ankle"),
+    "TOO DEEP - COME UP A LITTLE": ("hip", "knee", "ankle"),
     "DANGER: FORWARD LEAN": ("hip", "shoulder"),
     "FIX FORWARD LEAN": ("hip", "shoulder"),
     "STRAIGHTEN HIPS": ("shoulder", "hip", "knee"),
@@ -252,7 +255,7 @@ def classify(message, color):
 
 
 def to_spoken(message):
-    """'TOO DEEP (SPINE RISK)' -> 'Too deep, spine risk.' Only a fallback for a
+    """'KNEES CAVING IN! (PUSH OUT)' -> 'Knees caving in, push out.' Only a fallback for a
     message with no entry in coach_phrases.FAULT_PHRASES (a test guards against
     that), so a brand-new fault is spoken plainly rather than never."""
     text = message.replace("(", ", ").replace(")", "").replace(" - ", ", ")

@@ -502,6 +502,8 @@ def render_pdf(duration_seconds, rep_counts, plank_hold_seconds, fault_summary, 
             _labelled(pdf, "Set up:", " ".join(g["setup"]))
             _labelled(pdf, "Do it:", " ".join(g["execution"]))
             _labelled(pdf, "Breathing:", g["breathing"])
+            if g.get("technique_tips"):
+                _labelled(pdf, "Technique tips:", " ".join(g["technique_tips"]))
             url = video_url(name)
             if url:
                 pdf.set_x(pdf.l_margin)

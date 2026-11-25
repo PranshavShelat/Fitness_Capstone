@@ -108,6 +108,32 @@ def injury_first(rules):
             + [r for r in rest if not is_injury(r.message)])
 
 
+# Squat depth past BUF_MIN. The original engine logged it as an injury,
+# "TOO DEEP (SPINE RISK)". The spinal flexion that claim is about - the pelvis
+# tucking under at the bottom ("butt wink") - is NOT visible to one 2D camera:
+# the knee angle says how deep the athlete went, not whether the lower back
+# rounded. The rule fired on 41% of frames of the correct-form squat reference.
+# So, outside the legacy build, it is a technique cue: it still coaches depth,
+# but is never logged as an injury or used for an injury interrupt.
+SQUAT_TOO_DEEP_CUE = "TOO DEEP - COME UP A LITTLE"
+
+
+def _squat_rules(original_order):
+    ready = Rule(lambda M, P: M["leg"] > P["STAND"], "STAND READY", WHITE)
+    cave = Rule(lambda M, P: M["hip_width"] > P["HIP_WIDTH_MIN"]
+                and M["knee_ratio"] < P["KNEE_WIDTH_RATIO"] and M["leg"] < P["CAVE_BELOW"],
+                "KNEES CAVING IN! (PUSH OUT)", RED)
+    lower = Rule(lambda M, P: M["leg"] > P["BUF_MAX"] and M["_stage"] == "DOWN", "GO LOWER", ORANGE)
+    up = Rule(lambda M, P: M["leg"] > P["BUF_MAX"], "STAND UP", WHITE)
+    danger = Rule(lambda M, P: M["back"] > P["BACK_WARNING_MAX"], "DANGER: FORWARD LEAN", RED)
+    fix = Rule(lambda M, P: M["back"] > P["BACK_PERFECT_MAX"], "FIX FORWARD LEAN", YELLOW)
+    if original_order:
+        deep = Rule(lambda M, P: M["leg"] < P["BUF_MIN"], "TOO DEEP (SPINE RISK)", RED)
+        return [ready, cave, lower, up, deep, danger, fix]
+    deep = Rule(lambda M, P: M["leg"] < P["BUF_MIN"], SQUAT_TOO_DEEP_CUE, YELLOW)
+    return [ready, cave, danger, deep, lower, up, fix]
+
+
 def _src(*calibrations):
     """Collapses several Calibration objects into one provenance label + note."""
     sources = {c.source for c in calibrations}
@@ -184,17 +210,7 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             work_when=lambda M, P: M["leg"] < P["BUF_MAX"],
             rest_stage="UP", work_stage="DOWN", require_prev=True,
         ),
-        rules=[
-            Rule(lambda M, P: M["leg"] > P["STAND"], "STAND READY", WHITE),
-            Rule(lambda M, P: M["hip_width"] > P["HIP_WIDTH_MIN"]
-                 and M["knee_ratio"] < P["KNEE_WIDTH_RATIO"] and M["leg"] < P["CAVE_BELOW"],
-                 "KNEES CAVING IN! (PUSH OUT)", RED),
-            Rule(lambda M, P: M["leg"] > P["BUF_MAX"] and M["_stage"] == "DOWN", "GO LOWER", ORANGE),
-            Rule(lambda M, P: M["leg"] > P["BUF_MAX"], "STAND UP", WHITE),
-            Rule(lambda M, P: M["leg"] < P["BUF_MIN"], "TOO DEEP (SPINE RISK)", RED),
-            Rule(lambda M, P: M["back"] > P["BACK_WARNING_MAX"], "DANGER: FORWARD LEAN", RED),
-            Rule(lambda M, P: M["back"] > P["BACK_PERFECT_MAX"], "FIX FORWARD LEAN", YELLOW),
-        ],
+        rules=_squat_rules(original_order),
         default=("PERFECT SQUAT!", GREEN),
         telemetry=[
             lambda M, P: f"Leg: {int(M['leg'])} (Must drop below: {int(P['BUF_MAX'])})",

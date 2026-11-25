@@ -27,13 +27,6 @@ FAULT_PHRASES = {
         "again": ["Knees out, in line with your toes.",
                   "Think about spreading the floor with your feet."],
     },
-    "TOO DEEP (SPINE RISK)": {
-        "first": ["Stop a little higher at the bottom.",
-                  "That's a bit too deep, ease off the depth.",
-                  "Don't sink quite so low."],
-        "again": ["Come up a touch before the bottom.",
-                  "Keep the depth just above that point."],
-    },
     "DANGER: FORWARD LEAN": {
         "first": ["Keep your chest up as you squat.",
                   "Lift your chest, you're leaning forward.",
@@ -157,6 +150,15 @@ FAULT_PHRASES = {
     # ------------------------------------------------------------------
     # Technique faults (posture that is wrong, but not an injury risk)
     # ------------------------------------------------------------------
+    # Squat depth: a technique cue, not an injury claim (see
+    # exercise_specs.SQUAT_TOO_DEEP_CUE) - the wording only asks for less depth.
+    "TOO DEEP - COME UP A LITTLE": {
+        "first": ["Stop a little higher at the bottom.",
+                  "That's a bit too deep, ease off the depth.",
+                  "Don't sink quite so low."],
+        "again": ["Come up a touch before the bottom.",
+                  "Keep the depth just above that point."],
+    },
     "STRAIGHTEN ARMS (TOO BENT)": {
         "first": ["Keep your arms a little straighter.",
                   "Try not to bend your elbows so much.",
