@@ -30,8 +30,7 @@ from injury_knowledge import MISHAP_EXPLANATIONS, SOURCES
 
 # ---------------------------------------------------------------------------
 # Written guide. Keys are the display names used by plan.PLANNABLE_EXERCISES.
-# "mode" is the engine id (None-free: disabled drafts keep their id so the
-# guide lights up automatically once they are enabled).
+# "mode" is the engine id.
 # ---------------------------------------------------------------------------
 GUIDE = {
     "Squats": {

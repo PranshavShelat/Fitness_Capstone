@@ -7,10 +7,8 @@ from rag import retrieve_workout_context, retrieve_meal_context
 
 # Model names, retries and the backup model live in gemini_util.py.
 
-# The full golden_dataset exercise catalog, not just the 10 the app can give live camera
-# feedback on - a workout PLAN is a broader recommendation than what the real-time form
-# checker happens to support, so it draws from every exercise this project has reference
-# movement data for.
+# The full golden_dataset exercise catalog - the same 22 exercises the real-time form
+# checker supports.
 PLANNABLE_EXERCISES = [
     "Squats", "Planks", "Tricep Dips", "Pushups", "Pullups",
     "Russian Twists", "Bicep Curls", "Hammer Curls", "Lateral Raises", "Shoulder Press",

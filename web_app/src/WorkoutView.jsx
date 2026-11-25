@@ -26,6 +26,13 @@ const DEFAULT_EXERCISES = [
   { id: "PULLDOWN", name: "Lat Pulldown" },
   { id: "LEGEXT", name: "Leg Extension" },
   { id: "LEGRAISE", name: "Leg Raises" },
+  { id: "BENCH", name: "Bench Press" },
+  { id: "INCLINE", name: "Incline Bench Press" },
+  { id: "DECLINE", name: "Decline Bench Press" },
+  { id: "FLY", name: "Chest Fly Machine" },
+  { id: "DEADLIFT", name: "Deadlift" },
+  { id: "TBAR", name: "T-Bar Row" },
+  { id: "PUSHDOWN", name: "Tricep Pushdown" },
 ];
 
 // Everything except the two hold-based exercises (Planks, Russian Twists).

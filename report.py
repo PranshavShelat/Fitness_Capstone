@@ -24,6 +24,9 @@ MODE_LABELS = {
     "HAMMER": "Hammer Curls", "LATERAL": "Lateral Raises", "PRESS": "Shoulder Press",
     "RDL": "Romanian Deadlift", "HIPTHRUST": "Hip Thrust", "PULLDOWN": "Lat Pulldown",
     "LEGEXT": "Leg Extension", "LEGRAISE": "Leg Raises",
+    "BENCH": "Bench Press", "INCLINE": "Incline Bench Press", "DECLINE": "Decline Bench Press",
+    "FLY": "Chest Fly Machine", "DEADLIFT": "Deadlift", "TBAR": "T-Bar Row",
+    "PUSHDOWN": "Tricep Pushdown",
 }
 
 

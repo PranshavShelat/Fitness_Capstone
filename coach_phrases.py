@@ -395,9 +395,7 @@ FAULT_PHRASES = {
     },
 
     # ------------------------------------------------------------------
-    # Exercises that are defined but not enabled yet (bench variations, chest
-    # fly, deadlift, T-bar row, tricep pushdown). Covered now so that enabling
-    # one later never leaves the coach without words for it.
+    # Bench variations, chest fly, deadlift, T-bar row, tricep pushdown.
     # ------------------------------------------------------------------
     "TUCK ELBOWS (SHOULDER RISK)": {
         "first": ["Tuck your elbows in a little as you lower.",

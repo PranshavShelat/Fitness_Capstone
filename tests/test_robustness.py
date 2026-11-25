@@ -129,7 +129,14 @@ def main():
           f"{'OLD FAULT':>10}{'NEW FAULT':>10}{'NEW GATED':>10}")
     for sid, spec in specs.items():
         frames = read_frames(os.path.join("golden_dataset", GOLDEN_CSV[sid]))
-        true_reps = TRUE_REPS.get(sid, 0)
+        # Phantom reps are counted beyond the hand-counted ground truth where it
+        # exists; otherwise beyond the robust engine's own count on the clean
+        # recording (incline bench, deadlift, T-bar row have no ground truth).
+        if sid in TRUE_REPS:
+            true_reps = TRUE_REPS[sid]
+        else:
+            set_mode(spec, sid, True)
+            true_reps = replay(spec, frames)[0]
         for kind in KINDS:
             data = frames if kind == "clean" else corrupt(frames, kind)
             set_mode(spec, sid, False)
@@ -139,7 +146,7 @@ def main():
             t = totals[kind]
             t["old_extra"] += max(0, o_reps - true_reps); t["new_extra"] += max(0, n_reps - true_reps)
             t["old_fault"] += o_fault; t["new_fault"] += n_fault
-            if kind == "clean" and n_reps != true_reps:
+            if kind == "clean" and sid in TRUE_REPS and n_reps != true_reps:
                 lost_real_reps.append((sid, true_reps, n_reps, n_gated))
             if spec.rep or o_fault or n_fault:
                 print(f"{sid:<11}{kind:<14}{true_reps if spec.rep else '-':>5}"
@@ -148,7 +155,8 @@ def main():
         set_mode(spec, sid, True)
 
     n = len(specs)
-    print("\nSummary across all live exercises (phantom reps = counted beyond the true count):")
+    print("\nSummary across all exercises (phantom reps = counted beyond the ground truth where one "
+          "exists, else beyond the robust engine's clean-recording count):")
     print(f"{'CORRUPTION':<14}{'PHANTOM OLD':>12}{'PHANTOM NEW':>12}{'AVG FAULT OLD':>15}{'AVG FAULT NEW':>15}")
     for kind in KINDS:
         t = totals[kind]
@@ -157,7 +165,8 @@ def main():
         print("\nFAIL - clean recordings miscounted (true -> counted): "
               + ", ".join(f"{sid} {t}->{n}" for sid, t, n, _g in lost_real_reps))
         return 1
-    print(f"\nPASS - all {len(TRUE_REPS)} rep exercises count exactly the true reps on clean recordings.")
+    print(f"\nPASS - all {len(TRUE_REPS)} exercises with ground truth count exactly the true reps "
+          "on clean recordings.")
     return 0
 
 

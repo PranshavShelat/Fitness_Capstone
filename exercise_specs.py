@@ -959,12 +959,14 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
         metrics={
             "knee": angle("hip", "knee", "ankle"),
             # Hips peeling off the seat to swing the weight up. The obvious
-            # measure - the shoulder-hip-knee angle - is WRONG here and was
-            # measured to be: extending the knee moves the knee landmark, so that
-            # angle sweeps 90 degrees during a correct rep purely from the
-            # exercise itself, and a drift check on it fired on almost every
-            # frame. Torso lean does not move with the knee (8-15 degrees across
-            # the whole reference recording), so the drift is measured there.
+            # measure - the shoulder-hip-knee angle - is unusable here: on the
+            # reference recording it spans 37-128 deg (5th-95th percentile
+            # 45-90) yet is uncorrelated with the knee extension (r = 0.09). The
+            # seated thigh is foreshortened to a short hip->knee segment in the
+            # image, so ordinary knee-landmark jitter (sd 0.014-0.022) swings the
+            # angle widely, and a drift check on it fired on almost every frame.
+            # Torso lean is stable (8-15 deg across the whole reference
+            # recording), so the drift is measured there.
             "torso": smoothed("le_torso", lean("hip", "shoulder"), alpha=0.8),
             "torso_baseline": running_extreme("le_base", "torso", kind="min", decay=0.995),
             "seat_drift": lambda L, M, S, P: M["torso"] - M["torso_baseline"],
@@ -1073,14 +1075,9 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
         ],
     )
 
-    # Today's scope: the ten already-shipped exercises plus the five whose
-    # golden recordings calibrate cleanly. The remaining seven are drafted above
-    # and pass import, but stay disabled until they have been tuned and measured
-    # against their own recordings the same way - a spec that has not been
-    # validated has no business giving a user injury advice.
-    DRAFT = ("BENCH", "INCLINE", "DECLINE", "FLY", "DEADLIFT", "TBAR", "PUSHDOWN")
-    for draft_id in DRAFT:
-        specs[draft_id].enabled = False
+    # All 22 specs are offered (spec.enabled defaults to True). The deadlift and
+    # T-bar row run on documented fallback thresholds because their recordings
+    # do not show the movement (see their notes above and CALIBRATION.md).
 
     # The parity build (gates=False) reproduces the original engine exactly, so
     # it also switches off the webcam-robustness checks in spec_framework.
