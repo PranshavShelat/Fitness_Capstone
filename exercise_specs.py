@@ -11,6 +11,7 @@ is merely coaching depth or tempo; otherwise a dangerous position gets masked by
 a benign "go lower" message on the same frame.
 """
 from calibration import build_phase_reference, calibrate_angle, measure_visibility
+from injury_knowledge import MISHAP_EXPLANATIONS
 from pose_math import (
     angle, asymmetry, bilateral_angle, bilateral_y_diff, binned_deviation,
     calculate_angle, gap, lean, midpoint_lean, running_extreme, side_angle,
@@ -73,6 +74,40 @@ def rom_thresholds(low, high, frac=0.30):
     return low + frac * span, high - frac * span
 
 
+# State messages that describe WHERE the athlete is (at the start position, not
+# yet in the movement) rather than how well they are moving. They may stay above
+# injury rules when they lead a rule list. Every other non-injury message must
+# come after every injury rule - see injury_first() and tests/test_rule_order.py.
+#   STAND READY                - squat rest position (leg > 160 deg); exclusive
+#                                with every squat injury rule (all need leg < 140
+#                                or a bent-knee lean) in practice
+#   RAISE WEIGHTS TO SHOULDERS - press not started yet (wrists below shoulders);
+#                                the press faults describe a press in progress
+STATE_MESSAGES = ("STAND READY", "RAISE WEIGHTS TO SHOULDERS")
+
+
+def is_injury(message):
+    """A loggable injury fault (injury_knowledge.MISHAP_EXPLANATIONS)."""
+    return message in MISHAP_EXPLANATIONS
+
+
+def injury_first(rules):
+    """Reorders a rule list so every injury rule is evaluated before every
+    non-injury cue. The engine stops at the first matching rule, so an injury
+    rule listed below a coaching cue whose condition is true on the same frame
+    (e.g. squat GO LOWER above DANGER: FORWARD LEAN) was silently hidden by it.
+
+    Stable: leading STATE_MESSAGES keep their place, injury rules keep their
+    relative order, and so do the remaining cues.
+    """
+    n = 0
+    while n < len(rules) and rules[n].message in STATE_MESSAGES:
+        n += 1
+    lead, rest = rules[:n], rules[n:]
+    return (lead + [r for r in rest if is_injury(r.message)]
+            + [r for r in rest if not is_injury(r.message)])
+
+
 def _src(*calibrations):
     """Collapses several Calibration objects into one provenance label + note."""
     sources = {c.source for c in calibrations}
@@ -88,16 +123,24 @@ def _src(*calibrations):
     return label, notes
 
 
-def build_specs(side="auto", calib_side=None, gates=True, validate=True):
+def build_specs(side="auto", calib_side=None, gates=True, validate=True, original_order=None):
     """Builds every exercise spec.
 
-    side / calib_side / gates exist so the migration from the original
-    hand-written analyzers can be PROVEN equivalent: building with side="r",
-    calib_side="r", gates=False reproduces the original right-side-only,
-    ungated behaviour exactly, and the test suite asserts frame-by-frame
+    side / calib_side / gates / original_order exist so the migration from the
+    original hand-written analyzers can be PROVEN equivalent: building with
+    side="r", calib_side="r", gates=False reproduces the original
+    right-side-only, ungated behaviour exactly - including the original rule
+    order, messages and colours - and the test suite asserts frame-by-frame
     equality against the frozen original engine before the improved defaults
     are switched on.
+
+    original_order: True keeps every rule list in its original order (legacy);
+    False applies injury_first(). Defaults to the legacy order exactly when the
+    robustness gates are off, i.e. in the parity build.
     """
+    if original_order is None:
+        original_order = not gates
+
     def vis(threshold):
         return threshold if gates else 0.0
 
@@ -200,12 +243,21 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True):
             work_when=lambda M, P: M["elbow"] < P["TARGET"] + P["BUFFER"],
             rest_stage="UP", work_stage="DOWN", require_prev=True,
         ),
+        # The original analyzer reached its injury fault as the DEFAULT branch
+        # (elbow < TARGET - 10, the only case the three rules above it leave).
+        # The non-legacy spec states it as an explicit first rule with that same
+        # condition and makes PERFECT DEPTH the default - the identical outcome
+        # on every frame, but the injury check is now visibly first.
         rules=[
             Rule(lambda M, P: M["elbow"] > P["UP_STATE"], "READY", WHITE),
             Rule(lambda M, P: M["elbow"] > P["TARGET"] + P["BUFFER"], "GO LOWER", RED),
             Rule(lambda M, P: M["elbow"] >= P["TARGET"] - 10, "PERFECT DEPTH", GREEN),
+        ] if original_order else [
+            Rule(lambda M, P: M["elbow"] < P["TARGET"] - 10, "TOO DEEP (SHOULDER RISK)", ORANGE),
+            Rule(lambda M, P: M["elbow"] > P["UP_STATE"], "READY", WHITE),
+            Rule(lambda M, P: M["elbow"] > P["TARGET"] + P["BUFFER"], "GO LOWER", RED),
         ],
-        default=("TOO DEEP (SHOULDER RISK)", ORANGE),
+        default=("TOO DEEP (SHOULDER RISK)", ORANGE) if original_order else ("PERFECT DEPTH", GREEN),
         telemetry=[lambda M, P: f"Elbow: {int(M['elbow'])}"],
     )
 
@@ -977,6 +1029,8 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True):
     # The parity build (gates=False) reproduces the original engine exactly, so
     # it also switches off the webcam-robustness checks in spec_framework.
     for spec_id, spec in specs.items():
+        if not original_order:
+            spec.rules = injury_first(spec.rules)
         spec.robust = gates
         spec.critical = CRITICAL_JOINTS.get(spec_id, ())
         # Start every rep counter in its REST stage (see spec_framework, check

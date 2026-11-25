@@ -112,7 +112,8 @@ def legacy_runner(mode):
 def main():
     # Legacy-equivalent build: right side only, no visibility gate, no
     # calibration validation - exactly what the original code did.
-    specs = build_specs(side="r", calib_side="r", gates=False, validate=False)
+    specs = build_specs(side="r", calib_side="r", gates=False, validate=False,
+                        original_order=True)
     # Only the ten exercises the original engine implemented can be compared
     # against it; the twelve new ones have no reference to be identical to.
     specs = {k: v for k, v in specs.items() if k in LEGACY_MODES}
