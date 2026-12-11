@@ -14,18 +14,18 @@ message is a loggable injury fault (`injury_knowledge.MISHAP_EXPLANATIONS`).
 | Exercise | Side | Threshold source | Reps counted | Ground truth | Injury-fault frames | Notes |
 |---|---|---|---|---|---|---|
 | Squats | left | `golden` | 2 | 2 | 0.0% | depth target 90 deg (derived 31.4, capped) |
-| Planks | right | `golden` | hold | - | 0.0% | |
+| Planks | right | `mixed` | hold | - | 0.0% | hip line uses a documented straight-body standard (the reference is piked about 35 deg); knee derived from the recording |
 | Tricep Dips | right | `golden` | 3 | 3 | 0.0% | |
 | Pushups | left | `golden` | 9 | 9 | 0.3% | |
 | Pullups | left | `golden` | 1 | 1 | 0.0% | |
-| Russian Twists | right | `golden` | hold | - | 0.0% | |
+| Russian Twists | right | `golden` | 6 | 6 | 0.0% | reps counted on signed shoulder width, thresholds adapt to the user's own swing |
 | Bicep Curls | right | `golden` | 3 | 3 | 0.0% | |
 | Hammer Curls | left | `golden` | 3 | 3 | 0.7% | |
 | Lateral Raises | right | `golden` | 4 | 4 | 0.0% | target capped at 85 deg |
 | Shoulder Press | left | `golden` | 5 | 5 | 0.5% | |
 | Bench Press | left | `clamped` | 2 | 2 | 0.0% | derived depth 25.7 deg clamped to 45 |
 | Incline Bench Press | right | `clamped` | 2 | - | 0.0% | derived depth 31.3 deg clamped to 45 |
-| Decline Bench Press | right | `clamped` | 2 | 2 | 2.4% | derived depth 24.5 deg clamped to 45 |
+| Decline Bench Press | right | `clamped` | 2 | 2 | 0.0% | derived depth 24.5 deg clamped to 45 |
 | Chest Fly Machine | both | `golden` | 1 | 1 | 0.0% | reps counted on hand spread, 0.10-0.82 torso lengths |
 | Deadlift | right | `fallback` | 0 | - | 0.0% | hip moves only 24 deg in the recording (filmed front-on) |
 | Romanian Deadlift | right | `golden` | 1 | 1 | 0.0% | hinge to 76 deg |
@@ -36,7 +36,7 @@ message is a loggable injury fault (`injury_knowledge.MISHAP_EXPLANATIONS`).
 | Leg Raises | left | `golden` | 4 | 4 | 0.0% | raise to 47 deg |
 | Tricep Pushdown | left | `golden` | 1 | 1 | 0.0% | extend to 167.5 deg |
 
-Specs by label: golden 16, clamped 4, fallback 2. Ground truth: 17 exercises,
+Specs by label: golden 15, clamped 4, fallback 2, mixed 1. Ground truth: 18 exercises,
 all counted exactly. Incline bench has no ground truth (ambiguous cycle count
 in its rep-angle trace); deadlift and T-bar row recordings do not show the
 movement.
@@ -50,6 +50,8 @@ movement.
   the bench-press family.
 - **`fallback`** - the recording cannot support a threshold, so a documented range
   of motion is used.
+- **`mixed`** - some thresholds come from the recording and some from a documented
+  standard.
 
 ## Bugs this validation surfaced
 
@@ -61,11 +63,19 @@ movement.
 4. Phase-indexed references were always built from the right side; the flat-bench
    flare reference came from the far arm (elbow visibility 0.13).
 5. Decline bench UNEVEN PRESS gated on the MEAN visibility of both arms, so a guessed
-   far elbow (0.18) was carried by the others: 35.4% -> 2.4% of correct-form frames.
+   far elbow (0.18) was carried by the others: 35.4% -> 2.4% of correct-form frames. Requiring 10
+   consecutive uneven frames removed the rest (0.0%).
 6. A visibility near-tie counted as a vote to switch sides, forcing the plank onto its
    mis-tracked far side: 10.4% -> 0.0%.
 7. The chest fly counted reps on the hip-shoulder-elbow angle, which does not show a
    fly from the recording's viewpoint; it now uses hand spread (0 -> 1 rep).
+8. Mid-rep cues pointed the wrong way in seven specs (e.g. "GO LOWER" while standing
+   up); `tests/test_cue_direction.py` now checks the direction.
+9. The Russian-twist lean messages were swapped, and twists were not counted.
+10. The deadlift lockout-lean check could never fire; it now uses a signed lean, judged
+    only side-on (`tests/synthetic_deadlift.py`).
+11. The leg-extension "snap into lockout" fault flagged a fully straight knee, which is
+    correct form; it was removed.
 
 ## Design decisions
 

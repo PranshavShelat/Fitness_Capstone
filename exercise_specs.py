@@ -14,7 +14,8 @@ from calibration import build_phase_reference, calibrate_angle, calibrate_metric
 from injury_knowledge import MISHAP_EXPLANATIONS
 from pose_math import (
     angle, asymmetry, bilateral_angle, bilateral_y_diff, binned_deviation,
-    calculate_angle, gap, hand_spread, hand_spread_value, lean, midpoint_lean, running_extreme, side_angle,
+    calculate_angle, gap, hand_spread, hand_spread_value, hip_sag, lean, midpoint_lean, running_extreme,
+    side_angle, signed_back_lean,
     min_visibility, smoothed, torso_length, visibility, width_ratio, x_gap, y_diff, z_diff,
 )
 from spec_framework import GREEN, ORANGE, RED, WHITE, YELLOW, ExerciseSpec, RepPhase, Rule
@@ -86,7 +87,11 @@ def rom_thresholds(low, high, frac=0.30):
 #                                or a bent-knee lean) in practice
 #   RAISE WEIGHTS TO SHOULDERS - press not started yet (wrists below shoulders);
 #                                the press faults describe a press in progress
-STATE_MESSAGES = ("STAND READY", "RAISE WEIGHTS TO SHOULDERS")
+#   GET INTO PLANK POSITION    - plank: body not yet horizontal (standing,
+#                                kneeling, setting up); the hold timer stops
+STATE_MESSAGES = ("STAND READY", "RAISE WEIGHTS TO SHOULDERS", "GET INTO PLANK POSITION")
+PLANK_SETUP = "GET INTO PLANK POSITION"
+PLANK_PIKE_CUE = "LOWER YOUR HIPS"
 
 
 def is_injury(message):
@@ -126,7 +131,11 @@ def _squat_rules(original_order):
     cave = Rule(lambda M, P: M["hip_width"] > P["HIP_WIDTH_MIN"]
                 and M["knee_ratio"] < P["KNEE_WIDTH_RATIO"] and M["leg"] < P["CAVE_BELOW"],
                 "KNEES CAVING IN! (PUSH OUT)", RED)
-    lower = Rule(lambda M, P: M["leg"] > P["BUF_MAX"] and M["_stage"] == "DOWN", "GO LOWER", ORANGE)
+    # "GO LOWER" while still descending (rest stage UP, depth not yet reached);
+    # the original showed it in the DOWN stage, i.e. on the way back UP, and
+    # "STAND UP" on the way down. Legacy keeps the original.
+    approach = "DOWN" if original_order else "UP"
+    lower = Rule(lambda M, P: M["leg"] > P["BUF_MAX"] and M["_stage"] == approach, "GO LOWER", ORANGE)
     up = Rule(lambda M, P: M["leg"] > P["BUF_MAX"], "STAND UP", WHITE)
     danger = Rule(lambda M, P: M["back"] > P["BACK_WARNING_MAX"], "DANGER: FORWARD LEAN", RED)
     fix = Rule(lambda M, P: M["back"] > P["BACK_PERFECT_MAX"], "FIX FORWARD LEAN", YELLOW)
@@ -150,6 +159,21 @@ def _src(*calibrations):
         label = "mixed"
     notes = "; ".join(c.reason for c in calibrations if c.source != "golden")
     return label, notes
+
+
+def _dl_since_bottom(key):
+    """Deadlift: change in metric `key` since the deepest point (lowest hip
+    angle) of the current rep. Re-arms once the athlete is back near lockout."""
+    def fn(L, M, S, P):
+        hip = M["hip"]
+        if hip > P["HIP_TOP"] - P["BUFFER"] or "dl_bot_hip" not in S:
+            S["dl_bot_hip"], S["dl_bot_knee"], S["dl_bot_torso"] = hip, M["knee"], M["torso_raw"]
+        elif hip < S["dl_bot_hip"]:
+            S["dl_bot_hip"], S["dl_bot_knee"], S["dl_bot_torso"] = hip, M["knee"], M["torso_raw"]
+        if key == "knee":
+            return M["knee"] - S["dl_bot_knee"]
+        return S["dl_bot_torso"] - M["torso_raw"]   # torso lean shrinking = rising
+    return fn
 
 
 def build_specs(side="auto", calib_side=None, gates=True, validate=True, original_order=None):
@@ -242,25 +266,75 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
     p_hip = cal("Plank.csv", "shoulder", "hip", "knee", "static", 172)
     p_knee = cal("Plank.csv", *LEG, "static", 175)
     src, note = _src(p_hip, p_knee)
-    specs["PLANK"] = ExerciseSpec(
-        id="PLANK", name="Planks", reads=("shoulder", "hip", "knee", "ankle"),
-        side=side, min_visibility=vis(0.35),
-        calibration_source=src, calibration_notes=note,
-        params={"HIP_MIN": float(p_hip) - 10, "KNEE_MIN": float(p_knee) - 10},
-        metrics={
-            "hip": angle("shoulder", "hip", "knee"),
-            "knee": angle("hip", "knee", "ankle"),
-        },
-        rules=[
-            Rule(lambda M, P: M["hip"] < P["HIP_MIN"], "STRAIGHTEN HIPS", RED),
-            Rule(lambda M, P: M["knee"] < P["KNEE_MIN"], "STRAIGHTEN KNEES", ORANGE),
-        ],
-        default=("PERFECT PLANK", GREEN),
-        telemetry=[
-            lambda M, P: f"Hip: {int(M['hip'])}",
-            lambda M, P: f"Knee: {int(M['knee'])}",
-        ],
-    )
+    if not original_order:
+        # The hip check is SIGNED. The old one compared the unsigned
+        # shoulder-hip-knee angle with HIP_MIN, which (a) could not tell hips
+        # sagging (an injury) from hips piked up (only coaching) and (b) took
+        # HIP_MIN from Plank.csv - whose held plank is itself piked ~35 deg
+        # (hip 142-149) and includes getting into position (down to 67 deg) - so
+        # it sat at 124 deg: a sag had to reach ~50% of torso length to log.
+        # Limits are now the documented straight-line standard instead:
+        # sag > 15 deg below the shoulder-knee line, pike > 20 deg above it.
+        # The plank timer only runs while the body is roughly horizontal.
+        specs["PLANK"] = ExerciseSpec(
+            id="PLANK", name="Planks", reads=("shoulder", "hip", "knee", "ankle"),
+            side=side, min_visibility=vis(0.35),
+            calibration_source="mixed",
+            calibration_notes=("hip line: documented standard (reference plank is piked ~35 deg); "
+                               "knee: " + (note or "derived from recording")),
+            params={"SAG_MAX": 15, "PIKE_MAX": 20, "KNEE_MIN": float(p_knee) - 10,
+                    "BODY_FLAT_MIN": 50,
+                    # Counted in frames (the engine has no clock): ~1.3 s at
+                    # 30 fps, 0.7 s at 60 - long enough to cover settling in.
+                    "SETTLE_FRAMES": 40},
+            metrics={
+                "hip": angle("shoulder", "hip", "knee"),
+                "knee": angle("hip", "knee", "ankle"),
+                "sag": hip_sag("shoulder", "hip", "knee"),
+                # Shoulder->ankle line from vertical: 90 = flat; standing ~0.
+                "body": lean("ankle", "shoulder"),
+                # Frames the body has been flat in a row. Getting down into a
+                # plank passes through a sag (Plank.csv frames 11-17: hips 44 deg
+                # below the line, then up into the hold), so form is judged - and
+                # the timer runs - only once the hold has settled.
+                "settled": lambda L, M, S, P: S.__setitem__(
+                    "pl_flat", S.get("pl_flat", 0) + 1 if M["body"] >= P["BODY_FLAT_MIN"] else 0
+                ) or S["pl_flat"],
+            },
+            rules=[
+                Rule(lambda M, P: M["settled"] < P["SETTLE_FRAMES"], PLANK_SETUP, WHITE),
+                Rule(lambda M, P: M["sag"] > P["SAG_MAX"], "STRAIGHTEN HIPS", RED),
+                Rule(lambda M, P: M["sag"] < -P["PIKE_MAX"], PLANK_PIKE_CUE, ORANGE),
+                Rule(lambda M, P: M["knee"] < P["KNEE_MIN"], "STRAIGHTEN KNEES", ORANGE),
+            ],
+            default=("PERFECT PLANK", GREEN),
+            telemetry=[
+                lambda M, P: (f"Hips: {abs(M['sag']):.0f} deg {'below' if M['sag'] > 0 else 'above'} "
+                              f"the line (sag max {P['SAG_MAX']}, pike max {P['PIKE_MAX']})"),
+                lambda M, P: f"Knee: {int(M['knee'])}",
+            ],
+        )
+    else:
+        # Legacy (parity) build: the original unsigned hip check.
+        specs["PLANK"] = ExerciseSpec(
+            id="PLANK", name="Planks", reads=("shoulder", "hip", "knee", "ankle"),
+            side=side, min_visibility=vis(0.35),
+            calibration_source=src, calibration_notes=note,
+            params={"HIP_MIN": float(p_hip) - 10, "KNEE_MIN": float(p_knee) - 10},
+            metrics={
+                "hip": angle("shoulder", "hip", "knee"),
+                "knee": angle("hip", "knee", "ankle"),
+            },
+            rules=[
+                Rule(lambda M, P: M["hip"] < P["HIP_MIN"], "STRAIGHTEN HIPS", RED),
+                Rule(lambda M, P: M["knee"] < P["KNEE_MIN"], "STRAIGHTEN KNEES", ORANGE),
+            ],
+            default=("PERFECT PLANK", GREEN),
+            telemetry=[
+                lambda M, P: f"Hip: {int(M['hip'])}",
+                lambda M, P: f"Knee: {int(M['knee'])}",
+            ],
+        )
 
     # ==================================================================
     # 3. TRICEP DIPS
@@ -320,7 +394,8 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             Rule(lambda M, P: M["hip"] < P["HIP_MIN"], "HIPS SAGGING", RED),
             Rule(lambda M, P: M["flare"] > P["FLARE_MAX"], "TUCK ELBOWS (DON'T FLARE)", RED),
             Rule(lambda M, P: M["elbow"] > P["UP_STATE"] - 10, "ARMS EXTENDED (LOWER DOWN)", WHITE),
-            Rule(lambda M, P: M["elbow"] > P["TARGET"] + P["BUFFER"] and M["_stage"] == "DOWN",
+            Rule(lambda M, P: M["elbow"] > P["TARGET"] + P["BUFFER"]
+                 and M["_stage"] == ("DOWN" if original_order else "UP"),
                  "GO LOWER", ORANGE),
             Rule(lambda M, P: M["elbow"] > P["TARGET"] + P["BUFFER"], "PUSH BACK UP", YELLOW),
         ],
@@ -359,20 +434,71 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
     # ==================================================================
     tw = cal("Russian twists.csv", "shoulder", "hip", "knee", "static", 80)
     src, note = _src(tw)
-    specs["TWIST"] = ExerciseSpec(
-        id="TWIST", name="Russian Twists", reads=("shoulder", "hip", "knee"),
-        side=side, min_visibility=vis(0.35),
-        calibration_source=src, calibration_notes=note,
-        params={"TARGET_POSTURE": float(tw), "BUFFER": 15},
-        metrics={"core": angle("shoulder", "hip", "knee")},
-        rules=[
-            Rule(lambda M, P: M["core"] > P["TARGET_POSTURE"] + P["BUFFER"], "LEAN BACK MORE", RED),
-            Rule(lambda M, P: M["core"] < P["TARGET_POSTURE"] - P["BUFFER"],
-                 "SITTING TOO FAR BACK", ORANGE),
-        ],
-        default=("PERFECT V-HOLD POSTURE", GREEN),
-        telemetry=[lambda M, P: f"Core Angle: {int(M['core'])}"],
-    )
+    if original_order:
+        # Legacy (parity) build: the original posture-only hold, including its
+        # inverted messages, so the parity test still reproduces it exactly.
+        specs["TWIST"] = ExerciseSpec(
+            id="TWIST", name="Russian Twists", reads=("shoulder", "hip", "knee"),
+            side=side, min_visibility=vis(0.35),
+            calibration_source=src, calibration_notes=note,
+            params={"TARGET_POSTURE": float(tw), "BUFFER": 15},
+            metrics={"core": angle("shoulder", "hip", "knee")},
+            rules=[
+                Rule(lambda M, P: M["core"] > P["TARGET_POSTURE"] + P["BUFFER"], "LEAN BACK MORE", RED),
+                Rule(lambda M, P: M["core"] < P["TARGET_POSTURE"] - P["BUFFER"],
+                     "SITTING TOO FAR BACK", ORANGE),
+            ],
+            default=("PERFECT V-HOLD POSTURE", GREEN),
+            telemetry=[lambda M, P: f"Core Angle: {int(M['core'])}"],
+        )
+    else:
+        # Posture: the torso-thigh (shoulder-hip-knee) angle WIDENS as the
+        # athlete leans further back, so above the band they are too far back
+        # and below it too upright. The original analyzer had the two messages
+        # the wrong way round (tests/test_exercise_audit.py injects both leans).
+        #
+        # Reps: one rep = one full side-to-side twist. The signal is the signed
+        # shoulder width (l_shoulder.x - r_shoulder.x, in torso lengths): from
+        # the side-on view the posture check needs, turning one way opens the
+        # shoulders toward the camera and turning back closes them past neutral,
+        # so it swings in BOTH directions (-0.2 .. +0.45 on the reference) - the
+        # hands' offset only shows the twist toward the camera. Mirroring the
+        # user (facing the other way) leaves its sign unchanged.
+        # Thresholds adapt to the user's own swing (running high/low), because
+        # the neutral value depends on exactly how side-on the camera is; a
+        # swing below TWIST_MIN_SWING is holding still, not twisting.
+        specs["TWIST"] = ExerciseSpec(
+            id="TWIST", name="Russian Twists", reads=("shoulder", "hip", "knee"),
+            side=side, min_visibility=vis(0.35),
+            calibration_source=src, calibration_notes=note,
+            params={"TARGET_POSTURE": float(tw), "BUFFER": 15, "TWIST_MIN_SWING": 0.25,
+                    "TWIST_HIGH": 0.70, "TWIST_LOW": 0.30},
+            metrics={
+                "core": angle("shoulder", "hip", "knee"),
+                "turn": smoothed("tw_turn", lambda L, M, S, P: (
+                    (L.x("l_shoulder") - L.x("r_shoulder")) / max(torso_length(L), 1e-6)), alpha=0.5),
+                "turn_hi": running_extreme("tw_hi", "turn", kind="max", decay=0.99),
+                "turn_lo": running_extreme("tw_lo", "turn", kind="min", decay=0.99),
+                "turn_pos": lambda L, M, S, P: (
+                    (M["turn"] - M["turn_lo"]) / (M["turn_hi"] - M["turn_lo"])
+                    if M["turn_hi"] - M["turn_lo"] >= P["TWIST_MIN_SWING"] else 0.5),
+            },
+            rep=RepPhase(
+                rest_when=lambda M, P: M["turn_pos"] > P["TWIST_HIGH"],
+                work_when=lambda M, P: M["turn_pos"] < P["TWIST_LOW"],
+                rest_stage="SIDE_A", work_stage="SIDE_B", require_prev=True, initial="SIDE_A",
+            ),
+            rules=[
+                Rule(lambda M, P: M["core"] > P["TARGET_POSTURE"] + P["BUFFER"],
+                     "SITTING TOO FAR BACK", ORANGE),
+                Rule(lambda M, P: M["core"] < P["TARGET_POSTURE"] - P["BUFFER"], "LEAN BACK MORE", ORANGE),
+            ],
+            default=("PERFECT V-HOLD POSTURE", GREEN),
+            telemetry=[
+                lambda M, P: f"Core Angle: {int(M['core'])} (Target: {int(P['TARGET_POSTURE'])})",
+                lambda M, P: f"Twist: {M['turn_pos']:.2f}",
+            ],
+        )
 
     # ==================================================================
     # 7 & 8. BICEP / HAMMER CURLS
@@ -583,7 +709,7 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             params={"LOCKOUT": float(lock), "DEPTH": float(depth),
                     "WORK_THR": work_thr, "REST_THR": rest_thr,
                     "FLARE_REFERENCE": flare_ref, "FLARE_MARGIN": flare_margin,
-                    "WRIST_STACK_MAX": 0.09, "ASYM_MAX": 45},
+                    "WRIST_STACK_MAX": 0.09, "ASYM_MAX": 45, "BOTH_ARMS_FRAMES": 10},
             metrics={
                 "elbow": angle("shoulder", "elbow", "wrist"),
                 "flare": angle("hip", "shoulder", "elbow"),
@@ -598,6 +724,13 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
                 # mean of the four still reached 0.64, so a real arm was
                 # compared with a guessed one on 35% of correct-form frames.
                 "both_arms": min_visibility("r_elbow", "l_elbow", "r_wrist", "l_wrist"),
+                # ...and for several frames in a row. While the tracker locks on
+                # it briefly reports a hidden far arm as visible (Decline bench
+                # press.csv frames 0-4: 0.91 falling to 0.64), which logged a
+                # false UNEVEN PRESS on correct form.
+                "both_run": lambda L, M, S, P: S.__setitem__(
+                    "bench_both", S.get("bench_both", 0) + 1 if M["both_arms"] > 0.6 else 0
+                ) or S["bench_both"],
             },
             rep=RepPhase(
                 rest_when=lambda M, P: M["elbow"] > P["REST_THR"],
@@ -612,10 +745,10 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
                 # Only judged when the camera can actually see both arms - on a
                 # pure side view the far arm is interpolated, and comparing a
                 # real arm against an invented one flags every single rep.
-                Rule(lambda M, P: M["both_arms"] > 0.6 and M["asym"] > P["ASYM_MAX"],
+                Rule(lambda M, P: M["both_run"] >= P["BOTH_ARMS_FRAMES"] and M["asym"] > P["ASYM_MAX"],
                      "UNEVEN PRESS (BALANCE ARMS)", RED),
                 Rule(lambda M, P: M["elbow"] > P["LOCKOUT"] - 10, "ARMS LOCKED (LOWER SLOWLY)", WHITE),
-                Rule(lambda M, P: M["elbow"] > P["WORK_THR"] and M["_stage"] == "DOWN",
+                Rule(lambda M, P: M["elbow"] > P["WORK_THR"] and M["_stage"] == "UP",
                      "LOWER TO CHEST", ORANGE),
                 Rule(lambda M, P: M["elbow"] > P["WORK_THR"], "PRESS UP", YELLOW),
             ],
@@ -665,11 +798,29 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
                                    "torso lengths"),
         params={"SPREAD_OPEN": float(spread_open), "SPREAD_CLOSED": float(spread_closed),
                 "WORK_THR": fly_work, "REST_THR": fly_rest,
-                "OVER_STRETCH": min(float(fly_open) + 15, 95), "ELBOW_MIN": 120, "ELBOW_MAX": 178},
+                # Opening too wide, judged on HAND SPREAD. It used to be the
+                # hip-shoulder-elbow angle (> 95 deg), which is the arm's HEIGHT
+                # in a front view, not how far it opens: the reference sits at
+                # 28-57 deg, and +60 deg of injected opening fired on only 16% of
+                # frames. 1.5x the calibrated open position is above anything the
+                # correct reference does (max 1.17, one glitched frame) and well
+                # short of arms in line with the body (~2.5 torso lengths).
+                "OVER_SPREAD": 1.5 * float(spread_open),
+                # Seen from the front, a fly's soft elbow bend is foreshortened
+                # (reference median 125-128 deg), so 120 nagged correct reps. The
+                # fault is bending enough that the fly becomes a press.
+                "ELBOW_MIN": 100, "ELBOW_MAX": 178},
         metrics={
             "open": angle("hip", "shoulder", "elbow"),
             "elbow": angle("shoulder", "elbow", "wrist"),
             "spread": hand_spread(),
+            # The LESS bent arm. Turning a fly into a press bends both arms; one
+            # arm reading bent is foreshortening (an angled camera looking down
+            # the forearm: Chest fly machine.csv's left elbow reads ~90 deg at
+            # the open position on correct reps) or a one-frame glitch.
+            "elbow_both": lambda L, M, S, P: max(
+                calculate_angle(L.p("l_shoulder"), L.p("l_elbow"), L.p("l_wrist")),
+                calculate_angle(L.p("r_shoulder"), L.p("r_elbow"), L.p("r_wrist"))),
         },
         rep=RepPhase(
             rest_when=lambda M, P: M["spread"] > P["REST_THR"],
@@ -677,9 +828,9 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             rest_stage="OPEN", work_stage="CLOSED", require_prev=True, initial="OPEN",
         ),
         rules=[
-            Rule(lambda M, P: M["open"] > P["OVER_STRETCH"],
+            Rule(lambda M, P: M["spread"] > P["OVER_SPREAD"],
                  "TOO WIDE (SHOULDER CAPSULE STRAIN)", RED),
-            Rule(lambda M, P: M["elbow"] < P["ELBOW_MIN"], "DON'T BEND ARMS (HOLD THE ARC)", ORANGE),
+            Rule(lambda M, P: M["elbow_both"] < P["ELBOW_MIN"], "DON'T BEND ARMS (HOLD THE ARC)", ORANGE),
             Rule(lambda M, P: M["spread"] > P["WORK_THR"] and M["_stage"] == "CLOSED",
                  "OPEN SLOWLY, CONTROL THE STRETCH", YELLOW),
             Rule(lambda M, P: M["spread"] > P["WORK_THR"], "SQUEEZE CHEST TOGETHER", ORANGE),
@@ -714,12 +865,26 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
                 # Below this the hips have shot up ahead of the bar, leaving the
                 # back to do the lifting - the classic stiff-legged failure.
                 "STIFF_KNEE_MIN": 155, "STIFF_HIP_MAX": 110,
-                "LEAN_BACK_MAX": 20},
+                "LEAN_BACK_MAX": 20,
+                # Lockout = knees straight. Past it, shoulders more than this far
+                # BEHIND the hips is leaning back to "finish" the lift - lumbar
+                # hyperextension under load.
+                "LOCK_KNEE_MIN": 160, "BACK_LEAN_MAX": 15,
+                "HIPS_FIRST_KNEE": 30, "HIPS_FIRST_RATIO": 0.25},
         metrics={
             "hip": angle("shoulder", "hip", "knee"),
             "knee": angle("hip", "knee", "ankle"),
             "torso": smoothed("dl_torso", lean("hip", "shoulder"), alpha=0.8),
+            "back_lean": smoothed("dl_back", signed_back_lean(), alpha=0.6),
             "shoulder_below_hip": y_diff("shoulder", "hip"),
+            # Since the bottom of this rep: how far the knees have straightened,
+            # and how far the torso has risen toward vertical.
+            # Unsmoothed torso lean: the EMA above lags by a frame-rate
+            # dependent amount, which at 15 fps made the knees look ahead of the
+            # torso on clean lifts.
+            "torso_raw": lean("hip", "shoulder"),
+            "knee_gain": _dl_since_bottom("knee"),
+            "torso_rise": _dl_since_bottom("torso"),
         },
         rep=RepPhase(
             rest_when=lambda M, P: M["hip"] > P["HIP_TOP"] - P["BUFFER"],
@@ -727,14 +892,29 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             rest_stage="UP", work_stage="DOWN", require_prev=True,
         ),
         rules=[
-            Rule(lambda M, P: M["knee"] > P["STIFF_KNEE_MIN"] and M["hip"] < P["STIFF_HIP_MAX"],
+            # Hips shooting up: on the way up the knees straighten while the
+            # torso stays down, so the back ends up lifting a straight-legged
+            # load. The static test alone (straight knee + hip < 110) only
+            # matched a torso near horizontal; a real hips-first pull keeps the
+            # torso at 45-60 deg (tests/synthetic_deadlift.py), so the movement
+            # itself is judged too: knees +30 deg from the bottom while the torso
+            # has risen less than a quarter of that.
+            Rule(lambda M, P: (M["knee"] > P["STIFF_KNEE_MIN"] and M["hip"] < P["STIFF_HIP_MAX"])
+                 or (not original_order and M["knee_gain"] > P["HIPS_FIRST_KNEE"]
+                     and M["torso_rise"] < P["HIPS_FIRST_RATIO"] * M["knee_gain"]),
                  "HIPS TOO HIGH (BACK IS DOING THE LIFT)", RED),
             # At the top the torso should be vertical, not leaning back past it -
             # a "lean back to prove lockout" habit that hyperextends the lumbar spine.
+            # The original check (hip > HIP_TOP-8 AND unsigned lean > 20) could
+            # never fire: a 20 deg lean in either direction itself pulls the hip
+            # angle below HIP_TOP-8. Judged instead on straight knees plus a
+            # SIGNED lean, so leaning forward never counts as leaning back.
+            Rule(lambda M, P: M["knee"] > P["LOCK_KNEE_MIN"] and M["back_lean"] > P["BACK_LEAN_MAX"],
+                 "STAND TALL - DON'T LEAN AT LOCKOUT", RED) if not original_order else
             Rule(lambda M, P: M["hip"] > P["HIP_TOP"] - 8 and M["torso"] > P["LEAN_BACK_MAX"],
                  "STAND TALL - DON'T LEAN AT LOCKOUT", RED),
             Rule(lambda M, P: M["hip"] > P["HIP_TOP"] - P["BUFFER"], "LOCKED OUT - RESET", WHITE),
-            Rule(lambda M, P: M["hip"] > P["HIP_BOTTOM"] + P["BUFFER"] and M["_stage"] == "DOWN",
+            Rule(lambda M, P: M["hip"] > P["HIP_BOTTOM"] + P["BUFFER"] and M["_stage"] == "UP",
                  "HINGE LOWER TO THE BAR", ORANGE),
             Rule(lambda M, P: M["hip"] > P["HIP_BOTTOM"] + P["BUFFER"], "DRIVE HIPS THROUGH", YELLOW),
         ],
@@ -792,7 +972,7 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             Rule(lambda M, P: M["hip"] > P["HIP_TOP"] - 8 and M["torso"] > P["LEAN_BACK_MAX"],
                  "STAND TALL - DON'T LEAN AT LOCKOUT", RED),
             Rule(lambda M, P: M["hip"] > P["REST_THR"], "STANDING TALL - RESET", WHITE),
-            Rule(lambda M, P: M["hip"] > P["WORK_THR"] and M["_stage"] == "DOWN",
+            Rule(lambda M, P: M["hip"] > P["WORK_THR"] and M["_stage"] == "UP",
                  "PUSH HIPS BACK FURTHER", ORANGE),
             Rule(lambda M, P: M["hip"] > P["WORK_THR"], "SQUEEZE GLUTES, STAND UP", YELLOW),
         ],
@@ -879,7 +1059,7 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             Rule(lambda M, P: M["torso"] > P["LEAN_MAX"],
                  "STOP LEANING BACK (LOWER BACK STRAIN)", RED),
             Rule(lambda M, P: M["elbow"] > P["START"] - 10, "ARMS EXTENDED - BEGIN PULL", WHITE),
-            Rule(lambda M, P: M["elbow"] > P["WORK_THR"] and M["_stage"] == "DOWN",
+            Rule(lambda M, P: M["elbow"] > P["WORK_THR"] and M["_stage"] == "UP",
                  "PULL TO YOUR CHEST", ORANGE),
             Rule(lambda M, P: M["elbow"] > P["WORK_THR"], "CONTROL THE RETURN", YELLOW),
         ],
@@ -923,12 +1103,20 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             work_when=lambda M, P: M["elbow"] < P["PULL"] + P["BUFFER"],
             rest_stage="UP", work_stage="DOWN", require_prev=True,
         ),
+        # Torso rise is only judged while the arms are actually pulling. With the
+        # arms hanging, a rising torso is the athlete standing up between sets,
+        # not cheating a rep - judged on every frame, standing up after a clean
+        # set read as 140 frames of "TORSO RISING" (tests/synthetic_rows.py),
+        # because the hinge baseline only decays back slowly.
+        # Mid-rep cues: "row higher" while still on the way up to the pull (rest
+        # stage), "lower under control" once the pull was reached (work stage).
+        # They were the wrong way round.
         rules=[
-            Rule(lambda M, P: M["torso_rise"] > P["TORSO_RISE_MAX"],
+            Rule(lambda M, P: M["torso_rise"] > P["TORSO_RISE_MAX"] and M["elbow"] < P["START"] - 10,
                  "TORSO RISING - HOLD YOUR HINGE", RED),
             Rule(lambda M, P: M["torso"] < P["HINGE_MIN"], "HINGE FORWARD MORE", ORANGE),
             Rule(lambda M, P: M["elbow"] > P["START"] - 10, "ARMS EXTENDED - BEGIN ROW", WHITE),
-            Rule(lambda M, P: M["elbow"] > P["PULL"] + P["BUFFER"] and M["_stage"] == "DOWN",
+            Rule(lambda M, P: M["elbow"] > P["PULL"] + P["BUFFER"] and M["_stage"] == "UP",
                  "ROW HIGHER, ELBOWS BACK", ORANGE),
             Rule(lambda M, P: M["elbow"] > P["PULL"] + P["BUFFER"], "LOWER UNDER CONTROL", YELLOW),
         ],
@@ -952,12 +1140,16 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
         params={"TOP": float(le_top), "BOTTOM": float(le_bottom),
                 "REST_THR": rom_thresholds(float(le_bottom), float(le_top))[0],
                 "WORK_THR": rom_thresholds(float(le_bottom), float(le_top))[1],
-                # Snapping into full lockout drives patellofemoral compression at
-                # the very end of range; stop short of it rather than at it.
-                "LOCKOUT_MAX": max(float(le_top) + 8, 172),
+                # "Full extension" praise only near the real top. It used to be
+                # given from WORK_THR (123 deg) - 34 deg short of the reference top.
+                "FULL_EXT": float(le_top) - 15,
                 "SEAT_DRIFT_MAX": 12},
         metrics={
-            "knee": angle("hip", "knee", "ankle"),
+            # Lightly smoothed (about one frame of lag): the reference's partial
+            # extensions peak at 115-127 deg, right at WORK_THR, so raw
+            # webcam jitter turned them into phantom reps (test_voice_coach,
+            # jitter: ~2x the true count).
+            "knee": smoothed("le_knee", angle("hip", "knee", "ankle"), alpha=0.5),
             # Hips peeling off the seat to swing the weight up. The obvious
             # measure - the shoulder-hip-knee angle - is unusable here: on the
             # reference recording it spans 37-128 deg (5th-95th percentile
@@ -970,6 +1162,15 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             "torso": smoothed("le_torso", lean("hip", "shoulder"), alpha=0.8),
             "torso_baseline": running_extreme("le_base", "torso", kind="min", decay=0.995),
             "seat_drift": lambda L, M, S, P: M["torso"] - M["torso_baseline"],
+            # Frames in a row above FULL_EXT: one jittery frame is not a full
+            # extension (the same 2-frame rule the rep counter uses).
+            "full_run": lambda L, M, S, P: S.__setitem__(
+                "le_full", S.get("le_full", 0) + 1 if M["knee"] > P["FULL_EXT"] else 0) or S["le_full"],
+            # Whether this rep has reached a confirmed full extension yet
+            # (resets at the bottom of each rep).
+            "rep_full": lambda L, M, S, P: S.__setitem__(
+                "le_rep_full", 0.0 if M["knee"] < P["REST_THR"]
+                else max(S.get("le_rep_full", 0.0), 1.0 if M["full_run"] >= 2 else 0.0)) or S["le_rep_full"],
         },
         rep=RepPhase(
             rest_when=lambda M, P: M["knee"] < P["REST_THR"],
@@ -977,10 +1178,14 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             rest_stage="DOWN", work_stage="UP", require_prev=True, initial="DOWN",
         ),
         rules=[
-            Rule(lambda M, P: M["knee"] > P["LOCKOUT_MAX"], "DON'T SNAP INTO LOCKOUT", RED),
+            # No angle-based "snapping" injury: snapping is about SPEED, and a
+            # fully straight knee is correct form - the old rule (knee > 172)
+            # logged 10 false injuries on one set of full extensions.
             Rule(lambda M, P: M["seat_drift"] > P["SEAT_DRIFT_MAX"],
                  "HIPS LIFTING OFF THE SEAT", ORANGE),
-            Rule(lambda M, P: M["knee"] > P["WORK_THR"], "FULL EXTENSION - SQUEEZE", GREEN),
+            Rule(lambda M, P: M["full_run"] >= 2, "FULL EXTENSION - SQUEEZE", GREEN),
+            # Counted as a rep, but stopped short of the top this rep.
+            Rule(lambda M, P: M["knee"] > P["WORK_THR"] and not M["rep_full"], "EXTEND FULLY", ORANGE),
             Rule(lambda M, P: M["_stage"] == "UP", "LOWER SLOWLY", YELLOW),
         ],
         default=("EXTEND HIGHER", ORANGE),

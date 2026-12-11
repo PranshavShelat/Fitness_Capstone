@@ -467,8 +467,10 @@ _CHECKPOINTS = {
         f"Knees at least {P['KNEE_WIDTH_RATIO'] * 100:.0f}% as wide apart as the hips.",
     ],
     "PLANK": lambda P: [
-        f"Shoulder-hip-knee line: 180 deg is perfectly straight; under {_d(P['HIP_MIN'])} is flagged as sagging.",
+        f"Hips in line with shoulders and knees: more than {_d(P['SAG_MAX'])} below the line is "
+        f"flagged as sagging, more than {_d(P['PIKE_MAX'])} above it as piking.",
         f"Knees straight: knee angle above {_d(P['KNEE_MIN'])}.",
+        "The hold timer only runs while your body is in the plank position.",
     ],
     "DIP": lambda P: [
         f"Elbow angle at the bottom: about {_d(P['TARGET'])}.",
@@ -485,6 +487,7 @@ _CHECKPOINTS = {
     ],
     "TWIST": lambda P: [
         f"Torso-thigh angle: about {_d(P['TARGET_POSTURE'])} (+/- {P['BUFFER']} deg).",
+        "One rep = a full twist to one side and back to the other; film side-on.",
     ],
     "BICEP": lambda P: [
         f"Elbow angle at the top: about {_d(P['TARGET'])}.",
@@ -520,8 +523,8 @@ _CHECKPOINTS = {
         f"Torso lean back: under {_d(P['LEAN_MAX'])}.",
     ],
     "LEGEXT": lambda P: [
-        f"Knee angle at the top: about {_d(P['TOP'])} - straight but not locked.",
-        f"Snapping into lockout: above {_d(P['LOCKOUT_MAX'])}.",
+        f"Knee angle at the top: at least {_d(P['FULL_EXT'])} - straight but not locked.",
+        "Lift and lower slowly; don't kick the weight up.",
     ],
     "LEGRAISE": lambda P: [
         f"Hip angle at the top: about {_d(P['TOP'])} (legs pointing up).",
@@ -547,8 +550,8 @@ FAULT_MEASURES = {
         "limit": lambda P: (P["BACK_WARNING_MAX"], f"under {_d(P['BACK_WARNING_MAX'])} (ideal under {_d(P['BACK_PERFECT_MAX'])})"),
     },
     "STRAIGHTEN HIPS": {
-        "metric": "hip", "worst": "min", "what": "Shoulder-hip-knee line",
-        "limit": lambda P: (P["HIP_MIN"], f"at least {_d(P['HIP_MIN'])} (180 = perfectly straight)"),
+        "metric": "sag", "worst": "max", "what": "Hips below the shoulder-knee line",
+        "limit": lambda P: (P["SAG_MAX"], f"no more than {_d(P['SAG_MAX'])} below a straight line"),
     },
     "TOO DEEP (SHOULDER RISK)": {
         "metric": "elbow", "worst": "min", "what": "Elbow angle at the bottom",
@@ -565,6 +568,10 @@ FAULT_MEASURES = {
     "TUCK ELBOWS IN": {
         "metric": "flare", "worst": "max", "what": "Elbow angle forward of the torso",
         "limit": lambda P: (P["FLARE_MAX"], f"under {_d(P['FLARE_MAX'])}"),
+    },
+    "TOO WIDE (SHOULDER CAPSULE STRAIN)": {
+        "metric": "spread", "worst": "max", "what": "Hand spread (as % of torso length)", "pct": True,
+        "limit": lambda P: (P["OVER_SPREAD"], f"under {P['OVER_SPREAD'] * 100:.0f}%"),
     },
     "TOO HIGH (LOWER ARMS)": {
         "metric": "raise", "worst": "max", "what": "Arm angle from the body",
@@ -589,10 +596,6 @@ FAULT_MEASURES = {
     "STOP LEANING BACK (LOWER BACK STRAIN)": {
         "metric": "torso", "worst": "max", "what": "Torso lean back",
         "limit": lambda P: (P["LEAN_MAX"], f"under {_d(P['LEAN_MAX'])}"),
-    },
-    "DON'T SNAP INTO LOCKOUT": {
-        "metric": "knee", "worst": "max", "what": "Knee angle at the top",
-        "limit": lambda P: (P["LOCKOUT_MAX"], f"under {_d(P['LOCKOUT_MAX'])}"),
     },
 }
 
@@ -625,13 +628,13 @@ PLAIN = {
     "HIPS SAGGING": "Your hips dropped {how} too low, out of a straight line.",
     "TUCK ELBOWS (DON'T FLARE)": "Your elbows pointed {how} too far out to the sides.",
     "TUCK ELBOWS IN": "Your elbow moved {how} too far forward from your side.",
+    "TOO WIDE (SHOULDER CAPSULE STRAIN)": "Your arms opened {how} too wide at the stretch.",
     "TOO HIGH (LOWER ARMS)": "Your arms went {how} too high, above shoulder height.",
     "UNEVEN PRESS (BALANCE ARMS)": "One arm fell {how} too far behind the other.",
     "KEEP TORSO UPRIGHT (DON'T LEAN)": "You leaned {how} too far while pressing.",
     "TOO LOW (LOWER BACK ROUNDING)": "You bent {how} too low to keep your back flat.",
     "STAND TALL - DON'T LEAN AT LOCKOUT": "You leaned {how} too far at the top instead of standing straight.",
     "STOP LEANING BACK (LOWER BACK STRAIN)": "You leaned back {how} too far to move the bar.",
-    "DON'T SNAP INTO LOCKOUT": "Your knees snapped {how} too straight at the top.",
 }
 
 # Under this many degrees (or percentage points) past the limit = "a little".

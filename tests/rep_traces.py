@@ -41,7 +41,7 @@ SIGNALS = {
     "PRESS": ("press", "low"), "RDL": (HINGE, "low"), "HIPTHRUST": (HINGE, "high"),
     "PULLDOWN": (ARM, "low"), "LEGEXT": (LEG, "high"), "LEGRAISE": (HINGE, "low"),
     "BENCH": (ARM, "low"), "INCLINE": (ARM, "low"), "DECLINE": (ARM, "low"),
-    "FLY": ("spread", "low"), "PUSHDOWN": (ARM, "high"),
+    "FLY": ("spread", "low"), "PUSHDOWN": (ARM, "high"), "TWIST": ("turn", "low"),
 }
 NEW = ("BENCH", "INCLINE", "DECLINE", "FLY", "PUSHDOWN")
 SMOOTH = 5
@@ -53,6 +53,11 @@ def trace(sid):
     joints, worked = SIGNALS[sid]
     if joints == "spread":
         return np.array([hand_spread_value(Landmarks(f, "r")) for f in frames]), worked, "hand spread"
+    if joints == "turn":     # signed shoulder width in torso lengths (see the TWIST spec)
+        from pose_math import torso_length
+        vals = [(Landmarks(f, "r").x("l_shoulder") - Landmarks(f, "r").x("r_shoulder"))
+                / torso_length(Landmarks(f, "r")) for f in frames]
+        return np.array(vals), worked, "signed shoulder width"
     if joints == "press":   # the press is two-armed: mean of both elbows (as the engine reads it)
         vals = [(calculate_angle(Landmarks(f, "r").p("r_shoulder"), Landmarks(f, "r").p("r_elbow"),
                                  Landmarks(f, "r").p("r_wrist"))

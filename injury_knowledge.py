@@ -262,6 +262,52 @@ MISHAP_EXPLANATIONS = {
         ],
     },
 
+    # ------------------------------------------------------------------ BENCH PRESS (flat / incline / decline)
+    "TUCK ELBOWS (SHOULDER RISK)": {
+        "label": "Elbows Flaring Out (Bench Press)",
+        "evidence": "research",
+        "explanation": (
+            "Your elbows moved further away from your body than in a correct press, so your "
+            "shoulders were in a weaker position while holding the weight. The shoulder is the "
+            "body part most often injured in weight training, and a review found poor technique "
+            "is a common cause."
+        ),
+        "prevention": {
+            "fix": "Bring your elbows in a little closer to your sides as you lower the bar, and "
+                   "keep them there as you press. Squeeze your shoulder blades together first.",
+            "drill": _SHOULDER,
+            "progression": "If your elbows start to flare as you get tired, stop the set there or "
+                           "use a lighter weight. " + _PROGRESS,
+        },
+        "sources": [
+            ("KOLBER2010", "review of shoulder injuries in weight training"),
+            _SRC_SHOULDER, _SRC_PROGRESS,
+        ],
+    },
+
+    # ------------------------------------------------------------------ CHEST FLY
+    "TOO WIDE (SHOULDER CAPSULE STRAIN)": {
+        "label": "Opening Too Wide (Chest Fly)",
+        "evidence": "research",
+        "explanation": (
+            "Your hands opened much wider than a normal fly, so your arms swung back toward the "
+            "line of your body while holding the weight. That stretches the front of your shoulder "
+            "under load. The shoulder is the body part most often injured in weight training, and "
+            "a review found poor technique is a common cause."
+        ),
+        "prevention": {
+            "fix": "Stop the stretch while your hands are still in front of your chest, about where "
+                   "you feel a comfortable stretch. Keep a slight bend in your elbows throughout.",
+            "drill": _SHOULDER,
+            "progression": "If you can't control the open position, use a lighter weight or set the "
+                           "machine's range stop so the handles can't travel as far back. " + _PROGRESS,
+        },
+        "sources": [
+            ("KOLBER2010", "review of shoulder injuries in weight training"),
+            _SRC_SHOULDER, _SRC_PROGRESS,
+        ],
+    },
+
     # ------------------------------------------------------------------ CURLS
     "TUCK ELBOWS IN": {
         "label": "Elbow Moving Forward (Curl)",
@@ -498,32 +544,6 @@ MISHAP_EXPLANATIONS = {
         "sources": [("FM722", "p. 6-50 and 6-51, lat pulldown")],
     },
 
-    # ------------------------------------------------------------------ LEG EXTENSION
-    "DON'T SNAP INTO LOCKOUT": {
-        "label": "Snapping Knees Straight (Leg Extension)",
-        "evidence": "research",
-        "explanation": (
-            "You kicked your legs up hard and snapped your knees straight at the top, so "
-            "momentum finished the rep instead of your thigh muscles, and your knee joint was "
-            "jolted into its end position under weight. Official guidance straightens the legs "
-            "fully but without locking them, and lowers them slowly. Research on this exercise "
-            "found that near the fully straight position it pulls on the knee's main ligament "
-            "(the ACL), and that the pressure behind the kneecap is highest in the middle of "
-            "the movement, so moving slowly through the whole range matters."
-        ),
-        "prevention": {
-            "fix": "Straighten your legs slowly until they are straight but not locked, pause for a "
-                   "moment, then lower them slowly.",
-            "drill": "Practise with a light weight: lift slowly, stop just before your knees lock, "
-                     "hold for a moment, and lower slowly, until that pace feels natural.",
-            "progression": "Choose a weight you can lower more slowly than you lift. " + _PROGRESS,
-        },
-        "sources": [
-            ("FM722", "p. 6-32, straighten legs without locking"),
-            ("ESCAMILLA1998", "ACL tension near full extension; kneecap pressure mid-range"),
-            _SRC_PROGRESS,
-        ],
-    },
 }
 
 

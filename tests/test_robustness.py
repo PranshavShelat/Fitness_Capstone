@@ -100,6 +100,7 @@ TRUE_REPS = {"SQUAT": 2, "DIP": 3, "PUSHUP": 9, "PULLUP": 1, "BICEP": 3, "HAMMER
 # frames 110-130 jump between ~5 and ~155 deg, so 1 vs 2 cycles is ambiguous.
 # Deadlift and T-bar row are not here: their recordings do not show the movement.
 TRUE_REPS.update({
+    "TWIST": 6,      # signed shoulder width: 6 full side-to-side cycles (frames 40-194)
     "BENCH": 2,      # elbow angle (left side): lockout -> 23 -> 167 -> 23 -> 169
     "DECLINE": 2,    # elbow angle (right side); the opening frames are a partial rep
     "FLY": 1,        # hand spread: 0.8 open -> 0.1 closed -> 0.85 open

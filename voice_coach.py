@@ -183,6 +183,8 @@ TECHNIQUE_FAULTS = {
     "KNEES BENDING - HINGE, DON'T SQUAT", "MOVE YOUR FEET (SHINS SHOULD BE VERTICAL)",
     "HIPS LIFTING OFF THE SEAT", "KEEP LOWER BACK PRESSED DOWN", "STRAIGHTEN YOUR LEGS",
     "PIN ELBOWS TO YOUR SIDES", "HINGE FORWARD MORE", "FIX FORWARD LEAN",
+    # plank hips piked up: coached, not an injury
+    "LOWER YOUR HIPS",
     # bench family, chest fly, tricep pushdown, deadlift, T-bar row
     "DON'T BEND ARMS (HOLD THE ARC)", "STACK WRISTS OVER ELBOWS",
     "STOP LEANING ON THE BAR (USE YOUR TRICEPS)",
@@ -199,6 +201,7 @@ FAULT_JOINTS = {
     "DANGER: FORWARD LEAN": ("hip", "shoulder"),
     "FIX FORWARD LEAN": ("hip", "shoulder"),
     "STRAIGHTEN HIPS": ("shoulder", "hip", "knee"),
+    "LOWER YOUR HIPS": ("shoulder", "hip", "knee"),
     "STRAIGHTEN KNEES": ("hip", "knee", "ankle"),
     "HIPS SAGGING": ("shoulder", "hip", "knee"),
     "TUCK ELBOWS (DON'T FLARE)": ("hip", "shoulder", "elbow"),
@@ -216,7 +219,9 @@ FAULT_JOINTS = {
     "STAND TALL - DON'T LEAN AT LOCKOUT": ("shoulder", "hip", "knee"),
     "MOVE YOUR FEET (SHINS SHOULD BE VERTICAL)": ("hip", "knee", "ankle"),
     "STOP LEANING BACK (LOWER BACK STRAIN)": ("hip", "shoulder"),
-    "DON'T SNAP INTO LOCKOUT": ("hip", "knee", "ankle"),
+    "EXTEND FULLY": ("hip", "knee", "ankle"),
+    "TUCK ELBOWS (SHOULDER RISK)": ("shoulder", "elbow", "wrist", "hip"),
+    "TOO WIDE (SHOULDER CAPSULE STRAIN)": ("l_wrist", "r_wrist", "l_shoulder", "r_shoulder"),
     "HIPS LIFTING OFF THE SEAT": ("hip", "shoulder"),
     "KEEP LOWER BACK PRESSED DOWN": ("shoulder", "hip", "knee"),
     "STRAIGHTEN YOUR LEGS": ("hip", "knee", "ankle"),

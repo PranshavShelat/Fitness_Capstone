@@ -34,6 +34,13 @@ FAULT_PHRASES = {
         "again": ["Chest up, back tall.",
                   "Try to keep your chest lifted."],
     },
+    "LOWER YOUR HIPS": {
+        "first": ["Lower your hips into a straight line.",
+                  "Bring your hips down a little.",
+                  "Hips down, flat like a table."],
+        "again": ["Hips down a touch.",
+                  "Flatten out, hips lower."],
+    },
     "STRAIGHTEN HIPS": {
         "first": ["Bring your hips in line with your shoulders.",
                   "Level out your hips, one straight line.",
@@ -139,12 +146,12 @@ FAULT_PHRASES = {
         "again": ["Stay upright as you pull down.",
                   "Sit tall through the whole pull."],
     },
-    "DON'T SNAP INTO LOCKOUT": {
-        "first": ["Don't snap your knees straight at the top.",
-                  "Slow down as you reach the top.",
-                  "Control the top, no hard lockout."],
-        "again": ["Smooth at the top, no snapping.",
-                  "Ease into the top of each rep."],
+    "EXTEND FULLY": {
+        "first": ["Straighten your legs all the way at the top.",
+                  "Lift a little higher, legs nearly straight.",
+                  "Finish the rep with straight legs."],
+        "again": ["All the way up.",
+                  "A little higher at the top."],
     },
 
     # ------------------------------------------------------------------

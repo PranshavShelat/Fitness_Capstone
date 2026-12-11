@@ -12,6 +12,7 @@ from websockets.http11 import Response
 load_dotenv()
 
 from engine import EXERCISES, HOLD_MODES, REP_TRANSITIONS, analyze_frame, new_state
+from exercise_specs import PLANK_SETUP
 from db import init_db, log_fault, update_fault_measured
 from form_reference import fault_metric, guide_payload
 from injury_knowledge import MISHAP_EXPLANATIONS
@@ -224,9 +225,13 @@ async def process_frame(websocket):
 
             # Track plank hold time as a wall-clock delta since the last PLANK frame
             plank_hold_delta = 0.0
+            # Only while actually holding a plank: not while setting up
+            # (PLANK_SETUP) and not while the camera can't see the body.
             if mode == "PLANK":
                 now = time.monotonic()
-                if session["last_plank_ts"] is not None:
+                gated = "CAN'T SEE" in fb or "NOT VISIBLE" in fb or "NOT FULLY VISIBLE" in fb
+                holding = fb != PLANK_SETUP and not gated
+                if holding and session["last_plank_ts"] is not None:
                     plank_hold_delta = min(now - session["last_plank_ts"], 2.0)
                 session["last_plank_ts"] = now
 

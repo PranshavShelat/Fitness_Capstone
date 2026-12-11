@@ -35,10 +35,11 @@ const DEFAULT_EXERCISES = [
   { id: "PUSHDOWN", name: "Tricep Pushdown" },
 ];
 
-// Everything except the two hold-based exercises (Planks, Russian Twists).
+// Everything except the hold-based exercise (Planks). Russian Twists count one
+// rep per full side-to-side twist. The server's repBasedModes replaces this on connect.
 const DEFAULT_REP_BASED = DEFAULT_EXERCISES
   .map(ex => ex.id)
-  .filter(id => id !== "PLANK" && id !== "TWIST");
+  .filter(id => id !== "PLANK");
 
 // Voice coaching. Calm trainer, not an announcer: slightly slower than normal
 // speech and below full volume.

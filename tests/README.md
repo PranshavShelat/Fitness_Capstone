@@ -4,6 +4,9 @@
 |---|---|
 | `test_parity.py` | Legacy build reproduces the original hand-written analyzers frame for frame |
 | `test_rule_order.py` | In every spec, injury rules are evaluated before coaching cues |
+| `test_cue_direction.py` | Mid-rep cues point the way the athlete still has to move |
+| `test_exercise_audit.py` | Every exercise under mirrored, nearer/farther, 4:3 and different-fps input, plus injected faults (simulated; prints a report) |
+| `synthetic_deadlift.py`, `synthetic_rows.py` | Deadlift and T-bar row on synthetic side-on reps, since their recordings do not show the movement |
 | `test_all_exercises.py --all` | Each exercise on its own correct-form recording: reps, injury-fault frames |
 | `test_robustness.py` | Phantom reps and injury-fault rates under simulated webcam problems |
 | `test_voice_coach.py` | Voice-coach rules, pacing, noise, and replay of the recordings |
