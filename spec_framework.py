@@ -68,6 +68,47 @@ def _hidden(L, name):
     return off_frame and v < OFFFRAME_MIN_VISIBILITY
 
 
+def _adaptive_thresholds(a, M, S):
+    """Update the running range of `a.metric` and return (rest_thr, work_thr),
+    or None while the observed range is still below `a.min_range`."""
+    buf = S.setdefault("_ad_buf", [])
+    buf.append(float(M[a.metric]))
+    del buf[:-5]
+    if len(buf) < 5:
+        return None     # a median of one or two frames is no glitch filter
+    v = sorted(buf)[len(buf) // 2]
+    if a.window:
+        recent = S.setdefault("_ad_win", [])
+        recent.append(v)
+        del recent[:-a.window]
+        hi, lo = max(recent), min(recent)
+        S["_ad_hi"], S["_ad_lo"] = hi, lo
+        span = hi - lo
+        if span < a.min_range:
+            return None
+        if a.work_high:
+            return lo + a.frac * span, hi - a.frac * span
+        return hi - a.frac * span, lo + a.frac * span
+    hi, lo = S.get("_ad_hi"), S.get("_ad_lo")
+    if hi is None:
+        hi, lo = v, v
+    if v >= hi:
+        hi = v
+    else:
+        hi += (v - hi) * (1 - a.decay)
+    if v <= lo:
+        lo = v
+    else:
+        lo += (v - lo) * (1 - a.decay)
+    S["_ad_hi"], S["_ad_lo"] = hi, lo
+    span = hi - lo
+    if span < a.min_range:
+        return None
+    if a.work_high:
+        return lo + a.frac * span, hi - a.frac * span
+    return hi - a.frac * span, lo + a.frac * span
+
+
 def _joint_names(names):
     out = []
     for n in names:
@@ -116,6 +157,38 @@ class RepPhase:
     work_stage: str = "DOWN"
     require_prev: bool = True
     initial: str = "UP"
+    # Optional: learn the rep thresholds from the range this user actually
+    # moves through on this camera (see AdaptiveRange). None = fixed only.
+    adaptive: Optional["AdaptiveRange"] = None
+
+
+@dataclass
+class AdaptiveRange:
+    """Self-calibrating rep thresholds.
+
+    The fixed thresholds come from ONE golden recording, filmed from one angle.
+    A joint angle measured in 2D depends on where the camera stands: on the
+    held-out clips the same leg extension spans 37-105 deg from one 45-degree
+    view and 104-163 deg from another, and a side-on hammer curl spans
+    67-145 deg against fixed thresholds of 40/150 - so those clips counted zero
+    reps. Here the rep metric's own running min and max are tracked (over a
+    5-frame median, so one glitch frame cannot stretch the range), and once
+    the athlete has moved through at least `min_range` degrees the rest/work
+    thresholds sit `frac` of that range in from each end. Below `min_range`
+    (standing still, the start of the first rep) the fixed thresholds apply, so
+    jitter never counts a rep. Only the COUNTING adapts: form rules still use
+    their absolute limits.
+    """
+    metric: str
+    work_high: bool          # True when the worked position is the HIGH end
+    min_range: float = 35.0
+    frac: float = 0.30
+    decay: float = 0.997     # how fast an extreme relaxes back toward the signal
+    # If > 0: use the extremes of the last `window` frames instead of decaying
+    # ones, so a position held before the set (sitting deep while setting up a
+    # hip thrust) is forgotten within a few seconds instead of holding the
+    # learned range open long enough to miss shallower reps.
+    window: int = 0
 
 
 @dataclass
@@ -232,10 +305,19 @@ def analyze(spec, landmarks, state):
         stage = state.get("stage") or spec.rep.initial
         r = spec.rep
         wanted = stage
-        if r.rest_when(M, P):
+        is_rest, is_work = r.rest_when, r.work_when
+        thr = _adaptive_thresholds(r.adaptive, M, S) if r.adaptive and spec.robust else None
+        if thr:
+            rest_thr, work_thr = thr
+            v = M[r.adaptive.metric]
+            if r.adaptive.work_high:
+                is_rest, is_work = (lambda M, P: v < rest_thr), (lambda M, P: v > work_thr)
+            else:
+                is_rest, is_work = (lambda M, P: v > rest_thr), (lambda M, P: v < work_thr)
+        if is_rest(M, P):
             wanted = r.rest_stage
             S["_seen_rest"] = True
-        elif (r.work_when(M, P) and (not r.require_prev or stage == r.rest_stage)
+        elif (is_work(M, P) and (not r.require_prev or stage == r.rest_stage)
               and (not spec.robust or spec.starts_in_work or S.get("_seen_rest"))):
             wanted = r.work_stage
         if not spec.robust:

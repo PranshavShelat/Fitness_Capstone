@@ -129,13 +129,14 @@ def calibrate_angle(csv_name, a, b, c, mode, fallback, side=None,
     of the extreme rather than the single extreme frame, so one glitched frame
     cannot define the target.
 
-    A robust percentile estimator (5th/95th) was measured as an alternative and
-    REJECTED: for slow movements the athlete spends few frames at the endpoint,
-    so a percentile systematically under-reports the range actually achieved.
-    On Leg extension.csv the 95th percentile is 128 degrees where the lift
-    genuinely reaches 157 - a target that would coach the user to stop 30
-    degrees short of full extension every rep. A target should describe what a
-    good rep REACHES, which is an extreme, not a typical value.
+    A percentile estimator (5th/95th) was considered and not adopted: the
+    athlete spends few frames at the endpoint, so a percentile under-reports
+    the range a good rep reaches. The near-extreme mean has the opposite
+    weakness: when only one frame lies within 10 degrees of the extreme, that
+    frame IS the target. On Leg extension.csv the 157-degree top is a single
+    glitch frame (its neighbours read 103 and 116), so that spec overrides it
+    with its documented 160-degree fallback; the hip-thrust bottom (32.7
+    degrees) also rests on a single frame.
 
     `plausible` is an optional (lo, hi) anatomical window. A derived value
     outside it is clamped and labelled, which catches the case where the

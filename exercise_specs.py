@@ -10,6 +10,9 @@ wins, so anything that carries genuine injury risk is listed above anything that
 is merely coaching depth or tempo; otherwise a dangerous position gets masked by
 a benign "go lower" message on the same frame.
 """
+import math
+from dataclasses import replace as dc_replace
+
 from calibration import build_phase_reference, calibrate_angle, calibrate_metric, measure_visibility
 from injury_knowledge import MISHAP_EXPLANATIONS
 from pose_math import (
@@ -18,7 +21,8 @@ from pose_math import (
     side_angle, signed_back_lean,
     min_visibility, smoothed, torso_length, visibility, width_ratio, x_gap, y_diff, z_diff,
 )
-from spec_framework import GREEN, ORANGE, RED, WHITE, YELLOW, ExerciseSpec, RepPhase, Rule
+from spec_framework import (GREEN, ORANGE, RED, WHITE, YELLOW, AdaptiveRange, ExerciseSpec,
+                            RepPhase, Rule)
 
 # Which golden_dataset recording each exercise is calibrated from and validated
 # against. Kept as one map so the test suite, the calibration report and the
@@ -39,7 +43,9 @@ GOLDEN_CSV = {
 ARM = ("shoulder", "elbow", "wrist")
 
 # Exercises whose set naturally begins in the WORKED stage of their rep counter.
-STARTS_IN_WORK = {"PRESS"}
+# A conventional deadlift starts on the floor - its worked stage - so the
+# first pull to lockout is a rep even though the athlete was never seen standing.
+STARTS_IN_WORK = {"PRESS", "DEADLIFT"}
 
 # The joints each exercise's REP ANGLE is built from. If any of these is hidden
 # or out of the picture, tracking pauses ("step back") instead of counting reps
@@ -174,6 +180,48 @@ def _dl_since_bottom(key):
             return M["knee"] - S["dl_bot_knee"]
         return S["dl_bot_torso"] - M["torso_raw"]   # torso lean shrinking = rising
     return fn
+
+
+def _press_rep_elbow(L, M, S, P):
+    if bilateral_y_diff("wrist", "shoulder")(L, M, S, P) <= 0:
+        S["pr_rep_elbow"] = M["elbow"]
+    return S.get("pr_rep_elbow", P["TARGET_START"])
+
+
+def _dl_incline(L, M, S, P):
+    """Deadlift: degrees the torso is tipped forward from vertical, measured so
+    it reads the same from the side, the front or anywhere between.
+
+    The 2D hip angle and 2D lean only see a hinge seen in profile. Filmed
+    front-on the torso tips TOWARD the camera, so the hip angle stays at
+    157-174 and the lean at 6-15 deg through a full rep. What every view does
+    show is the torso's VERTICAL extent shrinking: hip-to-shoulder height is
+    L*cos(incline) whether the torso swings sideways in the picture or is
+    foreshortened toward the lens. So incline = acos(height / upright height).
+    Only vertical image distances are compared, so the frame's aspect ratio
+    cannot skew it.
+
+    The upright height is the tallest torso seen so far (5-frame median, so a
+    glitch cannot set it; relaxing very slowly, so stepping back from the camera
+    re-baselines). A conventional pull starts at the floor, before the athlete
+    has ever stood up, so the near shin - close to vertical through a deadlift -
+    sets a floor on it: upright torso height measured at least 1.0-1.3 shin
+    heights in every standing clip, so P["INCL_SHIN_FLOOR"] (0.9) shins can
+    only under-state the incline, never invent one."""
+    sy = (L.y("l_shoulder") + L.y("r_shoulder")) / 2
+    hy = (L.y("l_hip") + L.y("r_hip")) / 2
+    buf = S.setdefault("dl_incl_buf", [])
+    buf.append(hy - sy)
+    del buf[:-5]
+    height = sorted(buf)[len(buf) // 2]
+    ref = S.get("dl_incl_ref")
+    ref = height if ref is None or height > ref else ref + (height - ref) * (1 - P["INCL_REF_DECAY"])
+    S["dl_incl_ref"] = ref
+    if min(L.v("knee"), L.v("ankle")) >= 0.5:
+        ref = max(ref, P["INCL_SHIN_FLOOR"] * (L.y("ankle") - L.y("knee")))
+    if ref <= 1e-6:
+        return 0.0
+    return math.degrees(math.acos(max(-1.0, min(1.0, (hy - sy) / ref))))
 
 
 def build_specs(side="auto", calib_side=None, gates=True, validate=True, original_order=None):
@@ -341,15 +389,42 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
     # ==================================================================
     dip = cal("Tricep dips.csv", *ARM, "flexion", 90)
     src, note = _src(dip)
+
+    def _shoulder_yaw(L, M, S, P):
+        """How far the shoulder line is turned away from the camera, in degrees:
+        ~0 filmed from the front or behind, ~90 side-on. Uses MediaPipe's depth
+        (z, on the same scale as x), so - unlike shoulder width over torso
+        length - it does not depend on the camera's aspect ratio. Smoothed
+        (EMA 0.8, seeded with the first frame) because z jitters frame to frame."""
+        dx = abs(L.x("l_shoulder") - L.x("r_shoulder"))
+        dz = abs(L.z("l_shoulder") - L.z("r_shoulder"))
+        raw = math.degrees(math.atan2(dz, dx))
+        prev = S.get("dip_yaw", raw)
+        S["dip_yaw"] = 0.8 * prev + 0.2 * raw
+        return S["dip_yaw"]
+
     specs["DIP"] = ExerciseSpec(
         id="DIP", name="Tricep Dips", reads=ARM, side=side, min_visibility=vis(0.35),
         calibration_source=src, calibration_notes=note,
-        params={"UP_STATE": 150, "TARGET": float(dip), "BUFFER": 15},
-        metrics={"elbow": angle("shoulder", "elbow", "wrist")},
+        # SIDE_YAW_MIN: the over-depth check needs the elbow to bend across the
+        # picture. Filmed from in front or behind (yaw below 45 deg - halfway
+        # between facing the camera and side-on) the forearm and upper arm
+        # swing toward/away from the lens, the 2D elbow angle is a
+        # foreshortened projection (tricep_dips video21, front-on: correct reps
+        # read 50-58 deg), and the shoulder-risk fault is not raised.
+        params={"UP_STATE": 150, "TARGET": float(dip), "BUFFER": 15, "SIDE_YAW_MIN": 45},
+        metrics={"elbow": angle("shoulder", "elbow", "wrist"), "yaw": _shoulder_yaw},
         rep=RepPhase(
             rest_when=lambda M, P: M["elbow"] > P["UP_STATE"],
             work_when=lambda M, P: M["elbow"] < P["TARGET"] + P["BUFFER"],
             rest_stage="UP", work_stage="DOWN", require_prev=True,
+            # The fixed 150/82 deg pair comes from one side-on recording; from
+            # other angles the measured elbow range shifts (rear view: 82-167),
+            # and fast reps only just dip under 82. Learn the thresholds from
+            # this user's own elbow range once it spans 35 deg. Also counts a
+            # first rep already under way when tracking starts, if it was
+            # seen moving down from the straight-arm end.
+            adaptive=AdaptiveRange("elbow", work_high=False),
         ),
         # The original analyzer reached its injury fault as the DEFAULT branch
         # (elbow < TARGET - 10, the only case the three rules above it leave).
@@ -361,7 +436,12 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             Rule(lambda M, P: M["elbow"] > P["TARGET"] + P["BUFFER"], "GO LOWER", RED),
             Rule(lambda M, P: M["elbow"] >= P["TARGET"] - 10, "PERFECT DEPTH", GREEN),
         ] if original_order else [
-            Rule(lambda M, P: M["elbow"] < P["TARGET"] - 10, "TOO DEEP (SHOULDER RISK)", ORANGE),
+            # Over-depth is judged only (a) inside a rep - before the first
+            # rep, under a title overlay, tricep_dips_1 read elbow 15-30 deg
+            # from a lost skeleton - and (b) when the camera sees the elbow
+            # bend side-on (see SIDE_YAW_MIN).
+            Rule(lambda M, P: M["_stage"] == "DOWN" and M["yaw"] >= P["SIDE_YAW_MIN"]
+                 and M["elbow"] < P["TARGET"] - 10, "TOO DEEP (SHOULDER RISK)", ORANGE),
             Rule(lambda M, P: M["elbow"] > P["UP_STATE"], "READY", WHITE),
             Rule(lambda M, P: M["elbow"] > P["TARGET"] + P["BUFFER"], "GO LOWER", RED),
         ],
@@ -378,12 +458,24 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
         id="PUSHUP", name="Pushups", reads=("shoulder", "elbow", "wrist", "hip", "knee"),
         side=side, min_visibility=vis(0.35),
         calibration_source=src, calibration_notes=note,
+        # KNEEL_MAX: a knee bent past this (hip-knee-ankle) means the athlete
+        # is kneeling - setting up or getting up off the floor - not holding a
+        # push-up line, so the hip-line check is off (push-up video15 frames
+        # 23.7-23.9 s: dropping to the knees read as a 60-80 deg "sag").
+        # Straight-legged reps read 110-180 here even when foreshortened.
         params={"UP_STATE": 150, "TARGET": float(pu), "BUFFER": 25,
-                "HIP_MIN": 150, "FLARE_MAX": 75},
+                "HIP_MIN": 150, "FLARE_MAX": 75, "KNEEL_MAX": 100},
         metrics={
             "elbow": angle("shoulder", "elbow", "wrist"),
             "hip": angle("shoulder", "hip", "knee"),
             "flare": angle("hip", "shoulder", "elbow"),
+            # Signed: + = hips BELOW the shoulder-knee line (sag), - = piked.
+            "sag": hip_sag("shoulder", "hip", "knee"),
+            # Only trusted when the ankle is actually seen; a guessed ankle
+            # never switches the hip check off.
+            "kneeling": lambda L, M, S, P: (
+                L.v("ankle") >= 0.5
+                and calculate_angle(L.p("hip"), L.p("knee"), L.p("ankle")) < P["KNEEL_MAX"]),
         },
         rep=RepPhase(
             rest_when=lambda M, P: M["elbow"] > P["UP_STATE"],
@@ -391,7 +483,15 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             rest_stage="UP", work_stage="DOWN", require_prev=True,
         ),
         rules=[
-            Rule(lambda M, P: M["hip"] < P["HIP_MIN"], "HIPS SAGGING", RED),
+            # The legacy check compared the UNSIGNED shoulder-hip-knee angle with
+            # HIP_MIN, so hips piked UP also read as "sagging". From a raised
+            # front-45 camera a straight body already projects ~15-20 deg piked
+            # (Perfect_form Pushups: every "HIPS SAGGING" frame had the hips
+            # above the line, and push-up video15 opened with a 50-60 deg
+            # setup pike). Now only hips BELOW the line, by the same
+            # 180 - HIP_MIN = 30 deg, raise the lower-back fault.
+            Rule(lambda M, P: M["hip"] < P["HIP_MIN"], "HIPS SAGGING", RED) if original_order else
+            Rule(lambda M, P: M["sag"] > 180 - P["HIP_MIN"] and not M["kneeling"], "HIPS SAGGING", RED),
             Rule(lambda M, P: M["flare"] > P["FLARE_MAX"], "TUCK ELBOWS (DON'T FLARE)", RED),
             Rule(lambda M, P: M["elbow"] > P["UP_STATE"] - 10, "ARMS EXTENDED (LOWER DOWN)", WHITE),
             Rule(lambda M, P: M["elbow"] > P["TARGET"] + P["BUFFER"]
@@ -524,6 +624,10 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
                 rest_when=lambda M, P: M["elbow"] > P["EXTENDED"],
                 work_when=lambda M, P: M["elbow"] < P["TARGET"] + P["BUFFER"],
                 rest_stage="DOWN", work_stage="UP", require_prev=require_prev, initial="UP",
+                # The fixed pair (curl to within 15 deg of the reference peak)
+                # missed real reps by 2 deg from a 45-degree view and every rep
+                # from side-on, where the elbow reads 67-145 deg; see AdaptiveRange.
+                adaptive=AdaptiveRange("elbow", work_high=False, min_range=35),
             ),
             rules=[
                 Rule(lambda M, P: M["flare"] > P["FLARE_MAX"] or M["drift"] > P["LATERAL_MAX"],
@@ -604,6 +708,16 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
         value=lambda L: (L.y("r_shoulder") + L.y("l_shoulder")) / 2
                         - (L.y("r_elbow") + L.y("l_elbow")) / 2,
     )
+    # A rep sweeps through the mid-range angles in a few frames, so in ONE
+    # recording those bins hold 4-7 frames of one continuous motion and their
+    # stdev (0.0016 at 90-105 deg, 10x tighter than its neighbours) is not a
+    # population spread: ordinary person-to-person variation of 0.02 (2% of the
+    # frame) scored 10+ "stdevs" and fired the flare cue on every rep of correct
+    # presses. Same floor as config.extract_elbow_rise_reference (STDEV_FLOOR).
+    # The goal-post fault (elbow at shoulder height, bend 15-45 deg) still sits
+    # >4 floored stdevs above these bins. (Parity build: the original's table.)
+    if gates:
+        rise_ref = [(lo, hi, mean, max(sd, 0.02)) for lo, hi, mean, sd in rise_ref]
     src, note = _src(press)
     specs["PRESS"] = ExerciseSpec(
         id="PRESS", name="Shoulder Press", reads=("shoulder", "elbow", "wrist", "hip"),
@@ -613,6 +727,8 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             "TARGET_EXTENSION": float(press), "BUFFER": 15, "TARGET_START": 70,
             "BACK_LEAN_MAX": 20, "ASYM_MAX": 55, "WRIST_ELBOW_MAX": -0.03,
             "ELBOW_RISE_STDEV_MAX": 3.0, "ELBOW_RISE_REFERENCE": rise_ref,
+            # Parity build: never treated as side-on (the original judged every view).
+            "SIDE_ON_WIDTH_MAX": 0.25 if gates else -1.0,
             "ELBOW_FORWARD_MARGIN": 0.5, "ELBOW_BACK_MARGIN": 0.5,
             "ELBOW_FORWARD_REFERENCE": None, "ELBOW_BACK_REFERENCE": None,
         },
@@ -621,6 +737,13 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             "l_elbow": side_angle("l", *ARM),
             "elbow": bilateral_angle(*ARM),
             "asym": asymmetry(*ARM),
+            # The rep-count signal: the elbow angle, but only while the
+            # weights are at or above the shoulders. Straightening the arms
+            # with the dumbbells below the shoulders is lifting them off the
+            # knees or putting them down, not a lockout - the held value keeps
+            # those from counting as reps (a set starts racked at the shoulders,
+            # STARTS_IN_WORK, hence TARGET_START before the first valid frame).
+            "press_elbow": _press_rep_elbow,
             # Mean elbow depth relative to the shoulder. Only consumed by the two
             # z-based drift checks, which ship DISABLED (their references are None)
             # after measurement showed MediaPipe's monocular z is too noisy to
@@ -631,6 +754,18 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             "wrist_vs_elbow": bilateral_y_diff("wrist", "elbow"),
             "elbow_rise": bilateral_y_diff("shoulder", "elbow"),
             "back": midpoint_lean("hip", "shoulder"),
+            # Shoulder width in torso lengths (EMA so one jittery frame cannot
+            # flip it): ~0.85-1.4 facing the camera, ~0.35 in the golden recording's
+            # oblique view; under SIDE_ON_WIDTH_MAX (~17 deg or less from
+            # side-on) the far arm is hidden behind the head and torso and
+            # MediaPipe invents it (the far elbow reads 0-5 deg all set long),
+            # while the near arm's elbow bend is foreshortened (15-30 deg at the
+            # bottom of a real press). The checks that need BOTH arms or a true
+            # elbow bend refuse to judge from there.
+            "shoulder_width": smoothed("pr_shoulder_w", lambda L, M, S, P: (
+                (L.x("l_shoulder") - L.x("r_shoulder")) ** 2
+                + (L.y("l_shoulder") - L.y("r_shoulder")) ** 2) ** 0.5
+                / max(torso_length(L), 1e-6)),
             "rise_dev": binned_deviation("elbow_rise", "elbow", "ELBOW_RISE_REFERENCE"),
             "fwd_dev": lambda L, M, S, P: -binned_deviation(
                 "elbow_z", "elbow", "ELBOW_FORWARD_REFERENCE")(L, M, S, P),
@@ -640,6 +775,12 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             rest_when=lambda M, P: M["elbow"] > P["TARGET_EXTENSION"] - P["BUFFER"],
             work_when=lambda M, P: M["elbow"] <= P["TARGET_START"],
             rest_stage="UP", work_stage="DOWN", require_prev=True,
+            # A dumbbell press filmed from the front and below often tops out at
+            # 135-150 deg in 2D (arms tilt toward the camera and many lifters
+            # stop just short of lockout), under the fixed 155 deg rest line, so
+            # a whole set counted as 1 rep. Count on the user's own range; the
+            # "PRESS HIGHER (LOCKOUT)" cue still uses the absolute target.
+            adaptive=AdaptiveRange("press_elbow", work_high=False),
         ),
         rules=[
             Rule(lambda M, P: M["wrist_vs_shoulder"] > 0, "RAISE WEIGHTS TO SHOULDERS", WHITE),
@@ -651,9 +792,12 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
                  "ELBOWS TOO FAR FORWARD (ROTATE BACK)", RED),
             Rule(lambda M, P: M["back_dev"] > P["ELBOW_BACK_MARGIN"],
                  "ELBOWS TOO FAR BACK (BRING FORWARD SLIGHTLY)", RED),
-            Rule(lambda M, P: M["rise_dev"] > P["ELBOW_RISE_STDEV_MAX"],
+            Rule(lambda M, P: (M["rise_dev"] > P["ELBOW_RISE_STDEV_MAX"]
+                               and M["shoulder_width"] > P["SIDE_ON_WIDTH_MAX"]),
                  "DON'T FLARE ELBOWS (PRESS STRAIGHT UP)", RED),
-            Rule(lambda M, P: M["asym"] > P["ASYM_MAX"], "UNEVEN PRESS (BALANCE ARMS)", RED),
+            Rule(lambda M, P: (M["asym"] > P["ASYM_MAX"]
+                               and M["shoulder_width"] > P["SIDE_ON_WIDTH_MAX"]),
+                 "UNEVEN PRESS (BALANCE ARMS)", RED),
             Rule(lambda M, P: M["elbow"] > P["TARGET_EXTENSION"] - P["BUFFER"],
                  "PERFECT PRESS!", GREEN),
             Rule(lambda M, P: M["elbow"] <= P["TARGET_START"], "GOOD DEPTH, PRESS UP!", GREEN),
@@ -674,6 +818,41 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
     # same for all three - elbows flaring wide, which drives the humeral head
     # into the acromion under load.
     # ==================================================================
+    import math
+    import os
+
+    import numpy as np
+
+    from calibration import GOLDEN_DIR, read_frames
+    from pose_math import Landmarks
+
+    def _bench_view_cue(L):
+        # Cosine between ear-midpoint->nose (anterior) and shoulder->hip
+        # midpoints. Both vectors are mirror-symmetric, so a user facing the
+        # other way reads the same.
+        ex = (L.x("l_ear") + L.x("r_ear")) / 2
+        ey = (L.y("l_ear") + L.y("r_ear")) / 2
+        vx, vy = L.x("nose") - ex, L.y("nose") - ey
+        ux = (L.x("l_hip") + L.x("r_hip") - L.x("l_shoulder") - L.x("r_shoulder")) / 2
+        uy = (L.y("l_hip") + L.y("r_hip") - L.y("l_shoulder") - L.y("r_shoulder")) / 2
+        nv, nu = math.hypot(vx, vy), math.hypot(ux, uy)
+        if nv < 1e-4 or nu < 1e-3:
+            return None
+        return (vx * ux + vy * uy) / (nv * nu)
+
+    def _bench_view_cue_median(csv):
+        frames = read_frames(os.path.join(GOLDEN_DIR, csv)) if csv else []
+        cues = [c for c in (_bench_view_cue(Landmarks(f, "r")) for f in frames) if c is not None]
+        return float(np.median(cues)) if cues else None
+
+    def _bench_view_ema(L, M, S, P):
+        c = _bench_view_cue(L)
+        prev = S.get("bench_view")
+        if c is not None:
+            S["bench_view"] = c if prev is None else prev + 0.05 * (c - prev)
+            S["bench_view_n"] = S.get("bench_view_n", 0) + 1
+        return S.get("bench_view", 0.0)
+
     def _bench(spec_id, name, csv, flare_margin, torso_label):
         # A benched elbow bottoms out somewhere between roughly 45 and 110
         # degrees; a lockout is 150+. Anything outside those is the camera, not
@@ -701,6 +880,28 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             value=lambda L: calculate_angle(L.p("hip"), L.p("shoulder"), L.p("elbow")),
             names=("shoulder", "elbow", "wrist", "hip"),
         )
+        # Each reference is two or three reps, so some phase bins report a
+        # spread under 1 deg (Decline bench press.csv: 0.87) - far below the
+        # few degrees a 2D shoulder angle moves with landmark jitter and
+        # camera aspect alone, which made the same recording seen through a
+        # 4:3 camera log a flare. Floor the spread at 8 deg: at a 2.5-3 sd
+        # margin that still fires on a +30 deg flare (tucked ~45 -> flared ~80).
+        flare_ref = [(lo, hi, mean, max(sd, 8.0)) for lo, hi, mean, sd in flare_ref]
+        # ...but that reference only holds from the side of the body it was
+        # filmed from. Lowering the bar drives the elbow POSTERIOR (towards the
+        # bench), and from an oblique camera that motion projects onto the
+        # torso line: filmed from the head end it reads as the elbow moving
+        # towards the hips, from the foot end as it moving past the shoulder.
+        # incline bench press_1 (filmed from the foot end) shows 125-150 deg at
+        # the bottom of correct reps where the head-end reference has 64-77, a
+        # gap larger than any flare - no margin separates the two.
+        # Which end the camera sits at is read from the head: ear->nose points
+        # anterior, so its cosine with the shoulder->hip line is ~0 from the
+        # side, negative from the head end and positive from the foot end
+        # (Benchpress.csv -0.62, Inclined -0.47, Decline +0.32; incline bench
+        # press_1 +0.64). Flare is only judged while the live view matches
+        # the reference recording's.
+        ref_view = _bench_view_cue_median(csv)
         return ExerciseSpec(
             id=spec_id, name=name, reads=("shoulder", "elbow", "wrist", "hip"),
             side=side, min_visibility=vis(0.40),
@@ -709,11 +910,18 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             params={"LOCKOUT": float(lock), "DEPTH": float(depth),
                     "WORK_THR": work_thr, "REST_THR": rest_thr,
                     "FLARE_REFERENCE": flare_ref, "FLARE_MARGIN": flare_margin,
+                    "FLARE_VIEW_REF": ref_view, "FLARE_VIEW_TOL": 0.5, "FLARE_VIEW_FRAMES": 15,
                     "WRIST_STACK_MAX": 0.09, "ASYM_MAX": 45, "BOTH_ARMS_FRAMES": 10},
             metrics={
                 "elbow": angle("shoulder", "elbow", "wrist"),
                 "flare": angle("hip", "shoulder", "elbow"),
                 "flare_dev": binned_deviation("flare", "elbow", "FLARE_REFERENCE"),
+                # Smoothed over ~1 s: the nose/ear landmarks jitter frame to
+                # frame, and the camera end does not change mid-set.
+                "view": _bench_view_ema,
+                "flare_view_ok": lambda L, M, S, P: (
+                    P["FLARE_VIEW_REF"] is not None and S.get("bench_view_n", 0) >= P["FLARE_VIEW_FRAMES"]
+                    and abs(M["view"] - P["FLARE_VIEW_REF"]) <= P["FLARE_VIEW_TOL"]),
                 # Wrist should stay stacked vertically over the elbow; a wrist
                 # drifting horizontally away from it means a bent-back wrist
                 # taking load through the joint instead of the forearm.
@@ -738,7 +946,14 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
                 rest_stage="UP", work_stage="DOWN", require_prev=True,
             ),
             rules=[
-                Rule(lambda M, P: M["flare_dev"] > P["FLARE_MARGIN"],
+                # Judged only in the bottom of the rep (below the depth
+                # threshold). That is where a flared humerus is loaded into
+                # the acromion; near lockout the upper arm points at the
+                # ceiling, its direction against the torso says nothing about
+                # flare, and the reference there is camera geometry - on
+                # decline bench press_2 all 291 TUCK frames had the elbow at 137-180.
+                Rule(lambda M, P: M["flare_view_ok"] and M["elbow"] < P["WORK_THR"]
+                     and M["flare_dev"] > P["FLARE_MARGIN"],
                      "TUCK ELBOWS (SHOULDER RISK)", RED),
                 Rule(lambda M, P: M["wrist_stack"] > P["WRIST_STACK_MAX"],
                      "STACK WRISTS OVER ELBOWS", ORANGE),
@@ -855,6 +1070,7 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
     dl_bottom = cal("Deadlift.csv", "shoulder", "hip", "knee", "flexion", 95, min_range=60)
     dl_top = cal("Deadlift.csv", "shoulder", "hip", "knee", "extension", 172, min_range=60)
     src, note = _src(dl_bottom, dl_top)
+    from spec_framework import AdaptiveRange as _AdaptiveRange
     specs["DEADLIFT"] = ExerciseSpec(
         id="DEADLIFT", name="Deadlift", reads=("shoulder", "hip", "knee", "ankle"),
         side=side, min_visibility=vis(0.45),
@@ -870,7 +1086,20 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
                 # BEHIND the hips is leaning back to "finish" the lift - lumbar
                 # hyperextension under load.
                 "LOCK_KNEE_MIN": 160, "BACK_LEAN_MAX": 15,
-                "HIPS_FIRST_KNEE": 30, "HIPS_FIRST_RATIO": 0.25},
+                "HIPS_FIRST_KNEE": 30, "HIPS_FIRST_RATIO": 0.25,
+                # Reps are counted on torso incline (see _dl_incline). Lockout is
+                # a vertical torso; the floor position of a conventional pull
+                # puts it 45-65 deg forward (63 on the front-on reference clip).
+                "INCL_TOP": 25, "INCL_BOTTOM": 45,
+                "INCL_SHIN_FLOOR": 0.9, "INCL_REF_DECAY": 0.999,
+                # Incline and 2D lean further apart than this = the picture is
+                # not a profile, so the 2D hip angle and lean are not the real
+                # ones: front-on the hinge goes toward the lens (lean 6-15 while
+                # incline is 63); from a raised camera at 45 deg the shoulders
+                # even drop BELOW the hips in the image (lean 180, hip angle 8,
+                # incline 90). Side-on the two agree within ~17 deg even though
+                # a non-square frame squashes or stretches the lean's x axis.
+                "HIDDEN_HINGE_GAP": 25},
         metrics={
             "hip": angle("shoulder", "hip", "knee"),
             "knee": angle("hip", "knee", "ankle"),
@@ -885,8 +1114,21 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             "torso_raw": lean("hip", "shoulder"),
             "knee_gain": _dl_since_bottom("knee"),
             "torso_rise": _dl_since_bottom("torso"),
+            "incline": _dl_incline,
+            # True when the hip angle / lean do not show the real hinge (not side-on).
+            "hinge_hidden": lambda L, M, S, P: abs(M["incline"] - M["torso_raw"]) > P["HIDDEN_HINGE_GAP"],
         },
+        # Counted on torso incline, not the 2D hip angle: from the front the hip
+        # angle never left 157-174 through a full rep (counted 0), and from 45
+        # deg it read 175 on one side at the bottom. Incline reads the hinge from
+        # any side or front view. The adaptive range covers lifters whose floor
+        # position is more upright (sumo, long arms) than INCL_BOTTOM.
         rep=RepPhase(
+            rest_when=lambda M, P: M["incline"] < P["INCL_TOP"],
+            work_when=lambda M, P: M["incline"] > P["INCL_BOTTOM"],
+            rest_stage="UP", work_stage="DOWN", require_prev=True,
+            adaptive=_AdaptiveRange("incline", work_high=True, min_range=35),
+        ) if not original_order else RepPhase(
             rest_when=lambda M, P: M["hip"] > P["HIP_TOP"] - P["BUFFER"],
             work_when=lambda M, P: M["hip"] < P["HIP_BOTTOM"] + P["BUFFER"],
             rest_stage="UP", work_stage="DOWN", require_prev=True,
@@ -899,9 +1141,14 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             # torso at 45-60 deg (tests/synthetic_deadlift.py), so the movement
             # itself is judged too: knees +30 deg from the bottom while the torso
             # has risen less than a quarter of that.
-            Rule(lambda M, P: (M["knee"] > P["STIFF_KNEE_MIN"] and M["hip"] < P["STIFF_HIP_MAX"])
+            # Both tests read the 2D hip angle and lean, which are not the real
+            # ones unless the camera sees the hinge in profile (front-on the
+            # torso never appears to rise; from above the hip angle reads 8 deg
+            # at a normal bottom position), so off-profile it refuses to judge.
+            Rule(lambda M, P: (original_order or not M["hinge_hidden"]) and (
+                 (M["knee"] > P["STIFF_KNEE_MIN"] and M["hip"] < P["STIFF_HIP_MAX"])
                  or (not original_order and M["knee_gain"] > P["HIPS_FIRST_KNEE"]
-                     and M["torso_rise"] < P["HIPS_FIRST_RATIO"] * M["knee_gain"]),
+                     and M["torso_rise"] < P["HIPS_FIRST_RATIO"] * M["knee_gain"])),
                  "HIPS TOO HIGH (BACK IS DOING THE LIFT)", RED),
             # At the top the torso should be vertical, not leaning back past it -
             # a "lean back to prove lockout" habit that hyperextends the lumbar spine.
@@ -913,15 +1160,22 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
                  "STAND TALL - DON'T LEAN AT LOCKOUT", RED) if not original_order else
             Rule(lambda M, P: M["hip"] > P["HIP_TOP"] - 8 and M["torso"] > P["LEAN_BACK_MAX"],
                  "STAND TALL - DON'T LEAN AT LOCKOUT", RED),
-            Rule(lambda M, P: M["hip"] > P["HIP_TOP"] - P["BUFFER"], "LOCKED OUT - RESET", WHITE),
-            Rule(lambda M, P: M["hip"] > P["HIP_BOTTOM"] + P["BUFFER"] and M["_stage"] == "UP",
+            # Position cues also need the torso incline: front-on the hip angle
+            # reads ~160 at the floor too, which said "LOCKED OUT" at the bottom.
+            Rule(lambda M, P: M["hip"] > P["HIP_TOP"] - P["BUFFER"]
+                 and (original_order or M["incline"] < P["INCL_TOP"]), "LOCKED OUT - RESET", WHITE),
+            Rule(lambda M, P: M["hip"] > P["HIP_BOTTOM"] + P["BUFFER"] and M["_stage"] == "UP"
+                 and (original_order or M["incline"] < P["INCL_BOTTOM"]),
                  "HINGE LOWER TO THE BAR", ORANGE),
-            Rule(lambda M, P: M["hip"] > P["HIP_BOTTOM"] + P["BUFFER"], "DRIVE HIPS THROUGH", YELLOW),
+            Rule(lambda M, P: M["hip"] > P["HIP_BOTTOM"] + P["BUFFER"]
+                 and (original_order or M["incline"] < P["INCL_BOTTOM"]), "DRIVE HIPS THROUGH", YELLOW),
         ],
         default=("GOOD HINGE POSITION", GREEN),
         telemetry=[
             lambda M, P: f"Hip: {int(M['hip'])} | Knee: {int(M['knee'])}",
-            lambda M, P: f"Torso lean: {int(M['torso'])}",
+            lambda M, P: f"Torso lean: {int(M['torso'])} | Incline: {int(M['incline'])}",
+            lambda M, P: ("Not side-on: reps counted, hip checks need a side view"
+                          if M["hinge_hidden"] else "Side view: hip checks on"),
         ],
     )
 
@@ -943,15 +1197,29 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
         params={"HIP_BOTTOM": float(rdl_bottom), "HIP_TOP": float(rdl_top),
                 "WORK_THR": rom_thresholds(float(rdl_bottom), float(rdl_top))[0],
                 "REST_THR": rom_thresholds(float(rdl_bottom), float(rdl_top))[1],
-                "KNEE_MIN": 145, "LEAN_BACK_MAX": 20,
+                "KNEE_MIN": 145,
+                # Straight knees + shoulders more than this far BEHIND the hips
+                # = leaning back to "finish" the rep (DEADLIFT's limit). A signed
+                # lean, so it can be tighter than the old unsigned 20.
+                "LOCK_KNEE_MIN": 160, "LEAN_BACK_MAX": 15,
                 # Past the hinge the pelvis tucks and the lumbar spine flexes
                 # under load; stop the athlete a little short of the depth the
                 # reference lift reached rather than at it.
-                "HIP_FLOOR": max(float(rdl_bottom) - 12, 55)},
+                "HIP_FLOOR": max(float(rdl_bottom) - 12, 55),
+                # Shoulder width over torso length above which the camera is
+                # not side-on (same cut as pose_math.SIDE_ON_MAX_SPREAD). Side-on
+                # the shoulders nearly overlap (<= 0.25 through the reference
+                # rep); from the front or behind they read 0.4-3.
+                "SIDE_ON_MAX_SPREAD": 0.4},
         metrics={
             "hip": angle("shoulder", "hip", "knee"),
             "knee": angle("hip", "knee", "ankle"),
             "torso": smoothed("rdl_torso", lean("hip", "shoulder"), alpha=0.8),
+            # Shoulders BEHIND the hips (signed by the way the athlete faces);
+            # 0 when not side-on, where the sign cannot be read.
+            "back_lean": smoothed("rdl_back", signed_back_lean(), alpha=0.6),
+            "shoulder_spread": lambda L, M, S, P: (
+                abs(L.x("l_shoulder") - L.x("r_shoulder")) / max(torso_length(L), 1e-6)),
         },
         rep=RepPhase(
             rest_when=lambda M, P: M["hip"] > P["REST_THR"],
@@ -959,17 +1227,22 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             rest_stage="UP", work_stage="DOWN", require_prev=True,
         ),
         rules=[
-            Rule(lambda M, P: M["hip"] < P["HIP_FLOOR"], "TOO LOW (LOWER BACK ROUNDING)", RED),
+            # Depth is only judged side-on. Filmed from behind or in front the
+            # torso points along the camera axis and the 2D shoulder-hip-knee
+            # angle collapses: a correct rear-45 rep that stops at a normal
+            # depth read 35-45 deg at the bottom, far below HIP_FLOOR.
+            Rule(lambda M, P: M["shoulder_spread"] < P["SIDE_ON_MAX_SPREAD"] and M["hip"] < P["HIP_FLOOR"],
+                 "TOO LOW (LOWER BACK ROUNDING)", RED),
             Rule(lambda M, P: M["knee"] < P["KNEE_MIN"], "KNEES BENDING - HINGE, DON'T SQUAT", ORANGE),
-            # Only judged at a genuine lockout (hip within a few degrees of its
-            # top), and phrased direction-neutrally on purpose: segment_lean
-            # measures deviation from vertical without a sign, so it cannot tell
-            # leaning back from leaning forward. Keying it to REST_THR instead
-            # fired on 10% of a correct recording - frames mid-ascent where the
-            # athlete was still legitimately hinged FORWARD were reported as
-            # leaning BACK. At true lockout the torso should be vertical either
-            # way, so the check is correct there and only there.
-            Rule(lambda M, P: M["hip"] > P["HIP_TOP"] - 8 and M["torso"] > P["LEAN_BACK_MAX"],
+            # Leaning BACK past vertical at the top (lumbar hyperextension), as
+            # in DEADLIFT: lockout = straight knees, lean = SIGNED back lean, so
+            # still being hinged forward never counts. The earlier unsigned test
+            # (hip near HIP_TOP and torso lean > 20) could not see a real lean
+            # back - leaning either way pulls the 2D hip angle below HIP_TOP-8 -
+            # yet fired on correct front-view reps on the way up, where the hip
+            # angle reads near-straight while the torso is still pitched forward
+            # (and the smoothed lean lags the ascent).
+            Rule(lambda M, P: M["knee"] > P["LOCK_KNEE_MIN"] and M["back_lean"] > P["LEAN_BACK_MAX"],
                  "STAND TALL - DON'T LEAN AT LOCKOUT", RED),
             Rule(lambda M, P: M["hip"] > P["REST_THR"], "STANDING TALL - RESET", WHITE),
             Rule(lambda M, P: M["hip"] > P["WORK_THR"] and M["_stage"] == "UP",
@@ -1001,15 +1274,35 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
                 # A locked-out hip thrust puts the shin vertical, i.e. roughly a
                 # right angle at the knee. Far off that and the feet are placed
                 # wrong, which turns the lift into a quad or hamstring movement.
-                "KNEE_TOP_TARGET": 90, "KNEE_TOP_TOLERANCE": 35},
+                "KNEE_TOP_TARGET": 90, "KNEE_TOP_TOLERANCE": 35,
+                # Fixed rep thresholds on "hip_drop" (torso lengths), used until
+                # the adaptive range below has been learned.
+                "DROP_REST": 0.35, "DROP_WORK": 0.12},
         metrics={
             "hip": angle("shoulder", "hip", "knee"),
+            # What counts the rep: how far the hips hang below the straight
+            # shoulder-knee line, in torso lengths (0 = flat bridge at lockout).
+            # The hip ANGLE was used before, but the golden recording put its
+            # bottom at 33 deg while real bench-supported reps bottom out at
+            # 100-155 deg depending on depth and camera angle, so every held-out
+            # clip counted zero. A vertical distance barely changes as the
+            # camera swings from side-on toward 45 degrees, and the adaptive
+            # range absorbs differences in how deep each person goes.
+            "hip_drop": smoothed("ht_drop", lambda L, M, S, P:
+                                 (L.y("hip") - (L.y("shoulder") + L.y("knee")) / 2)
+                                 / max(torso_length(L), 1e-6), alpha=0.5),
             "knee": angle("hip", "knee", "ankle"),
         },
         rep=RepPhase(
-            rest_when=lambda M, P: M["hip"] < P["REST_THR"],
-            work_when=lambda M, P: M["hip"] > P["WORK_THR"],
+            rest_when=lambda M, P: M["hip_drop"] > P["DROP_REST"],
+            work_when=lambda M, P: M["hip_drop"] < P["DROP_WORK"],
             rest_stage="DOWN", work_stage="UP", require_prev=True, initial="DOWN",
+            # Range learned over the last ~5 s (150 frames at 30 fps): sitting
+            # deep while setting up must not hold the learned bottom open, or
+            # the shallower working reps after it are missed. 0.2 torso lengths
+            # of movement before it takes over: less than the shallowest real
+            # set (~0.3), more than the slow drift of lying down to start.
+            adaptive=AdaptiveRange("hip_drop", work_high=False, min_range=0.2, window=150),
         ),
         # NOTE - deliberately NOT checked: hip hyperextension at lockout ("ribs
         # down"). The shoulder-hip-knee angle saturates at 180 degrees, so a
@@ -1131,6 +1424,16 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
     # 20. LEG EXTENSION
     # ==================================================================
     le_top = cal("Leg extension.csv", *LEG, "extension", 160, min_range=60, plausible=(135, 178))
+    if validate and le_top.source == "golden":
+        # The derived top (157 deg) rests on a single glitch frame: the frames
+        # on either side of it read 103 and 116 deg. Recalculating without it
+        # gives about 130 deg, which would praise users for stopping well short
+        # of a straight knee, so the documented 160 deg fallback is used.
+        derived_top = float(le_top)
+        le_top = dc_replace(
+            le_top, value=160.0, source="fallback", derived=derived_top,
+            reason=f"derived top {derived_top:.0f} deg rests on one glitch frame; documented 160 deg used")
+        cal_log["Leg extension.csv"][-1] = le_top
     le_bottom = cal("Leg extension.csv", *LEG, "flexion", 60, min_range=60, plausible=(30, 100))
     src, note = _src(le_top, le_bottom)
     specs["LEGEXT"] = ExerciseSpec(
@@ -1143,13 +1446,30 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
                 # "Full extension" praise only near the real top. It used to be
                 # given from WORK_THR (123 deg) - 34 deg short of the reference top.
                 "FULL_EXT": float(le_top) - 15,
-                "SEAT_DRIFT_MAX": 12},
+                "SEAT_DRIFT_MAX": 12,
+                # Rep phase on how far the ankle hangs below the knee, in torso
+                # lengths (see "shin_drop"): ~0.9 with the shin hanging, ~0.1 at
+                # full extension on every held-out clip, side-on or 45 degrees.
+                "SHIN_REST": 0.75, "SHIN_WORK": 0.40, "SHIN_FULL": 0.30},
         metrics={
             # Lightly smoothed (about one frame of lag): the reference's partial
             # extensions peak at 115-127 deg, right at WORK_THR, so raw
             # webcam jitter turned them into phantom reps (test_voice_coach,
             # jitter: ~2x the true count).
             "knee": smoothed("le_knee", angle("hip", "knee", "ankle"), alpha=0.5),
+            # What actually counts the rep. The 2D knee angle only tracks the
+            # extension when the camera is side-on: from the usual 45-degree
+            # front view the extended shin points AT the camera, foreshortens,
+            # and the projected angle COLLAPSES to ~30 deg at full extension
+            # (the reference recording reads 105 deg bent and 30 deg straight),
+            # so every 45-degree clip counted zero reps. The ankle's height
+            # relative to the knee does not have that problem: the hanging shin
+            # puts the ankle a shin-length below the knee in any view, the
+            # extended one brings it up to knee height. Normalised by torso
+            # length, so distance from the camera does not matter.
+            "shin_drop": smoothed("le_shin", lambda L, M, S, P:
+                                  (L.y("ankle") - L.y("knee")) / max(torso_length(L), 1e-6),
+                                  alpha=0.5),
             # Hips peeling off the seat to swing the weight up. The obvious
             # measure - the shoulder-hip-knee angle - is unusable here: on the
             # reference recording it spans 37-128 deg (5th-95th percentile
@@ -1165,16 +1485,16 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
             # Frames in a row above FULL_EXT: one jittery frame is not a full
             # extension (the same 2-frame rule the rep counter uses).
             "full_run": lambda L, M, S, P: S.__setitem__(
-                "le_full", S.get("le_full", 0) + 1 if M["knee"] > P["FULL_EXT"] else 0) or S["le_full"],
+                "le_full", S.get("le_full", 0) + 1 if M["shin_drop"] < P["SHIN_FULL"] else 0) or S["le_full"],
             # Whether this rep has reached a confirmed full extension yet
             # (resets at the bottom of each rep).
             "rep_full": lambda L, M, S, P: S.__setitem__(
-                "le_rep_full", 0.0 if M["knee"] < P["REST_THR"]
+                "le_rep_full", 0.0 if M["shin_drop"] > P["SHIN_REST"]
                 else max(S.get("le_rep_full", 0.0), 1.0 if M["full_run"] >= 2 else 0.0)) or S["le_rep_full"],
         },
         rep=RepPhase(
-            rest_when=lambda M, P: M["knee"] < P["REST_THR"],
-            work_when=lambda M, P: M["knee"] > P["WORK_THR"],
+            rest_when=lambda M, P: M["shin_drop"] > P["SHIN_REST"],
+            work_when=lambda M, P: M["shin_drop"] < P["SHIN_WORK"],
             rest_stage="DOWN", work_stage="UP", require_prev=True, initial="DOWN",
         ),
         rules=[
@@ -1185,12 +1505,12 @@ def build_specs(side="auto", calib_side=None, gates=True, validate=True, origina
                  "HIPS LIFTING OFF THE SEAT", ORANGE),
             Rule(lambda M, P: M["full_run"] >= 2, "FULL EXTENSION - SQUEEZE", GREEN),
             # Counted as a rep, but stopped short of the top this rep.
-            Rule(lambda M, P: M["knee"] > P["WORK_THR"] and not M["rep_full"], "EXTEND FULLY", ORANGE),
+            Rule(lambda M, P: M["shin_drop"] < P["SHIN_WORK"] and not M["rep_full"], "EXTEND FULLY", ORANGE),
             Rule(lambda M, P: M["_stage"] == "UP", "LOWER SLOWLY", YELLOW),
         ],
         default=("EXTEND HIGHER", ORANGE),
         telemetry=[
-            lambda M, P: f"Knee: {int(M['knee'])} (Target: {int(P['TOP'])})",
+            lambda M, P: f"Ankle below knee: {M['shin_drop']:.2f} torso (Full: < {P['SHIN_FULL']:.2f})",
             lambda M, P: f"Seat drift: {int(M['seat_drift'])} (Max: {int(P['SEAT_DRIFT_MAX'])})",
         ],
     )

@@ -92,11 +92,16 @@ def replay(spec, frames):
 # the squat clip, and counted the first lowering of a hip thrust filmed from the top.
 TRUE_REPS = {"SQUAT": 2, "DIP": 3, "PUSHUP": 9, "PULLUP": 1, "BICEP": 3, "HAMMER": 3,
              "LATERAL": 4, "PRESS": 5, "RDL": 1, "HIPTHRUST": 2, "PULLDOWN": 1,
-             "LEGEXT": 2, "LEGRAISE": 4}
+             "LEGEXT": 4, "LEGRAISE": 4}
 # Counted from the rep-angle trace (tests/rep_traces.py): complete rest -> worked
 # -> rest cycles counted by eye on reports/rep_traces/<id>.png AND by a
 # peak/valley detector (prominence >= 50% of the trace's range); added only
-# where the two agree. Incline bench is NOT here: its clip starts mid-rep and
+# where the two agree. LEGEXT is the exception: its 2 came from the knee-angle
+# trace, which is the wrong signal from this 45-degree front view (the extended
+# shin points at the camera and the projected angle collapses to ~30 deg at full
+# extension). The video shows 4 extensions (1.3, 4.0, 6.7 and 9.7 s), which the
+# ankle-height signal the spec now counts on also gives.
+# Incline bench is NOT here: its clip starts mid-rep and
 # frames 110-130 jump between ~5 and ~155 deg, so 1 vs 2 cycles is ambiguous.
 # Deadlift and T-bar row are not here: their recordings do not show the movement.
 TRUE_REPS.update({
