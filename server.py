@@ -11,12 +11,16 @@ from websockets.http11 import Response
 
 load_dotenv()
 
-from engine import EXERCISES, REP_TRANSITIONS, analyze_frame, new_state
-from db import init_db, log_fault
+from engine import EXERCISES, HOLD_MODES, REP_TRANSITIONS, analyze_frame, new_state
+from exercise_specs import PLANK_SETUP
+from db import init_db, log_fault, update_fault_measured
+from form_reference import fault_metric, guide_payload
 from injury_knowledge import MISHAP_EXPLANATIONS
 from report import generate_report_pdf, REPORTS_DIR
 from plan import generate_workout_plan, generate_meal_plan
 from coach_agent import create_chat_session, send_chat_message
+from voice_coach import VoiceCoach
+from gemini_util import is_transient
 
 VALID_GOALS = ("CUT", "MAINTAIN", "BULK")
 VALID_DIETS = ("VEG_EGGS", "VEG_NO_EGGS", "NON_VEG")
@@ -39,6 +43,106 @@ class MockLandmark:
 # pose-tracking noise so it never gets written into a report as fact.
 FAULT_MIN_STREAK = 5
 
+def _reset_fault_tracking(session):
+    session["fault_candidate"] = None
+    session["fault_streak"] = 0
+    session["fault_logged"] = False
+    session["fault_row"] = None
+    session["fault_rep"] = None
+    session["fault_worst"] = None
+    session["fault_dirty"] = False
+
+
+async def _flush_fault(session):
+    """Writes the worst value seen over the current fault streak to its row."""
+    if session.get("fault_row") and session.get("fault_dirty"):
+        await asyncio.to_thread(update_fault_measured, session["fault_row"], session["fault_worst"])
+        session["fault_dirty"] = False
+
+
+def _worse(current, value, direction):
+    if value is None:
+        return current
+    if current is None:
+        return value
+    return min(current, value) if direction == "min" else max(current, value)
+
+
+async def _send_report(websocket, data):
+    try:
+        filename, pdf_bytes = await asyncio.to_thread(
+            generate_report_pdf,
+            data.get("session_id"),
+            data.get("duration_seconds", 0),
+            data.get("rep_counts", {}),
+            data.get("plank_hold_seconds", 0),
+            data.get("profile"),
+        )
+        await websocket.send(json.dumps({
+            "action": "report_ready",
+            "filename": filename,
+            "pdf_base64": base64.b64encode(pdf_bytes).decode("ascii"),
+        }))
+    except websockets.ConnectionClosed:
+        # The PDF is already saved in reports/ - the Dashboard can still list it.
+        print("Report generated but the browser disconnected before it could be sent.")
+    except Exception as report_error:
+        try:
+            await websocket.send(json.dumps({"action": "report_error", "message": str(report_error)}))
+        except websockets.ConnectionClosed:
+            pass
+
+
+async def _send_chat_reply(websocket, session, data):
+    # One chat at a time per connection, so replies stay in order and the
+    # shared chat session is never used by two threads at once.
+    async with session["chat_lock"]:
+        try:
+            # One chat session per WS connection, created on the first message -
+            # bound to whatever profile/session_id came in with that first message,
+            # then reused (with full conversation memory) for the rest of this
+            # connection's messages.
+            if session["chat"] is None:
+                                session["chat_client"], session["chat"], session["chat_config"] = create_chat_session(
+                    data.get("profile"), data.get("session_id"),
+                    data.get("workout_plan"), data.get("meal_plan"),
+                    plan_updates=session["plan_updates"],
+                )
+            reply, session["chat"] = await asyncio.to_thread(
+                send_chat_message, session["chat_client"], session["chat"],
+                session["chat_config"], data.get("message", ""))
+            payload = {"action": "chat_reply", "reply": reply}
+            payload.update(session["plan_updates"])   # workout_plan / meal_plan, if any
+            session["plan_updates"].clear()
+            await websocket.send(json.dumps(payload))
+        except websockets.ConnectionClosed:
+            pass
+        except Exception as chat_error:
+            session["plan_updates"].clear()   # never attach a stale plan to a later reply
+            try:
+                message = str(chat_error)
+                if is_transient(chat_error):
+                    message = ("GymBro is busy right now because Google's servers are "
+                               "overloaded. Please try again in a minute.")
+                await websocket.send(json.dumps({"action": "chat_error", "message": message}))
+            except websockets.ConnectionClosed:
+                pass
+
+
+def _spawn(session, coro):
+    """Run slow work (report, Gemini chat) in the background.
+
+    It must NOT be awaited inside the message loop: while the loop is blocked,
+    the camera's ~30 frames/s pile up, the websockets library stops reading the
+    socket once its queue is full, the browser's keepalive pongs go unread, and
+    after 20 s the server kills the connection ("1011 keepalive ping timeout")
+    - which is exactly what happened to report generation once Gemini was on.
+    """
+    task = asyncio.create_task(coro)
+    session["tasks"].add(task)
+    task.add_done_callback(session["tasks"].discard)
+
+
 async def process_frame(websocket):
     # Per-connection state - each call to process_frame is a fresh connection,
     # so this is naturally isolated per client (no cross-client leakage).
@@ -47,9 +151,24 @@ async def process_frame(websocket):
         # lose a half-completed rep, and no exercise can inherit another's stage.
         "states": {}, "mode": None, "last_plank_ts": None,
         "fault_candidate": None, "fault_streak": 0, "fault_logged": False,
+        # Report detail: which rep a fault happened on, and the worst measured
+        # value over the streak (e.g. deepest knee angle) - see _flush_fault.
+        "fault_row": None, "fault_rep": None, "fault_worst": None, "fault_dirty": False,
+        # Completed reps per exercise this connection, for rep_index.
+        "reps": {},
         # Both lazily created on the first chat message - "chat_client" must be kept
         # alive here for as long as "chat" is in use (see create_chat_session).
         "chat": None, "chat_client": None,
+        "chat_lock": asyncio.Lock(),
+        # Plans the coach chat generated during a reply - sent to the browser with
+        # that reply so the dashboard cards update (filled by coach_agent's tools).
+        "plan_updates": {},
+        # Strong references to background tasks so they aren't garbage-collected.
+        "tasks": set(),
+        # Rep-driven voice coach: silent by default, speaks only on confirmed
+        # faults, fixes and clean streaks (voice_coach.py). The browser speaks
+        # only these cues, never the raw per-frame text.
+        "coach": VoiceCoach(),
     }
 
     async for message in websocket:
@@ -57,45 +176,12 @@ async def process_frame(websocket):
             data = json.loads(message)
 
             if data.get("action") == "generate_report":
-                try:
-                    filename, pdf_bytes = await asyncio.to_thread(
-                        generate_report_pdf,
-                        data.get("session_id"),
-                        data.get("duration_seconds", 0),
-                        data.get("rep_counts", {}),
-                        data.get("plank_hold_seconds", 0),
-                        data.get("profile"),
-                    )
-                    await websocket.send(json.dumps({
-                        "action": "report_ready",
-                        "filename": filename,
-                        "pdf_base64": base64.b64encode(pdf_bytes).decode("ascii"),
-                    }))
-                except Exception as report_error:
-                    await websocket.send(json.dumps({
-                        "action": "report_error",
-                        "message": str(report_error),
-                    }))
+                await _flush_fault(session)
+                _spawn(session, _send_report(websocket, data))
                 continue
 
             if data.get("action") == "chat":
-                try:
-                    # One chat session per WS connection, created on the first message -
-                    # bound to whatever profile/session_id came in with that first message,
-                    # then reused (with full conversation memory) for the rest of this
-                    # connection's messages.
-                    if session["chat"] is None:
-                        session["chat_client"], session["chat"] = create_chat_session(
-                            data.get("profile"), data.get("session_id"),
-                            data.get("workout_plan"), data.get("meal_plan"),
-                        )
-                    reply = await asyncio.to_thread(send_chat_message, session["chat"], data.get("message", ""))
-                    await websocket.send(json.dumps({"action": "chat_reply", "reply": reply}))
-                except Exception as chat_error:
-                    await websocket.send(json.dumps({
-                        "action": "chat_error",
-                        "message": str(chat_error),
-                    }))
+                _spawn(session, _send_chat_reply(websocket, session, data))
                 continue
 
             mode = data.get("mode")
@@ -118,9 +204,9 @@ async def process_frame(websocket):
             # kept, so returning to an exercise resumes where it left off.
             if session["mode"] is not None and mode != session["mode"]:
                 session["last_plank_ts"] = None
-                session["fault_candidate"] = None
-                session["fault_streak"] = 0
-                session["fault_logged"] = False
+                await _flush_fault(session)
+                _reset_fault_tracking(session)
+                session["coach"].reset()
             session["mode"] = mode
 
             state = session["states"].get(mode) or new_state(mode)
@@ -135,12 +221,17 @@ async def process_frame(websocket):
                 worked, rest = REP_TRANSITIONS[mode]
                 if prev_stage == worked and state.get("stage") == rest:
                     rep_completed = True
+                    session["reps"][mode] = session["reps"].get(mode, 0) + 1
 
             # Track plank hold time as a wall-clock delta since the last PLANK frame
             plank_hold_delta = 0.0
+            # Only while actually holding a plank: not while setting up
+            # (PLANK_SETUP) and not while the camera can't see the body.
             if mode == "PLANK":
                 now = time.monotonic()
-                if session["last_plank_ts"] is not None:
+                gated = "CAN'T SEE" in fb or "NOT VISIBLE" in fb or "NOT FULLY VISIBLE" in fb
+                holding = fb != PLANK_SETUP and not gated
+                if holding and session["last_plank_ts"] is not None:
                     plank_hold_delta = min(now - session["last_plank_ts"], 2.0)
                 session["last_plank_ts"] = now
 
@@ -151,21 +242,47 @@ async def process_frame(websocket):
             # every frame after), keyed by session_id (not this connection) so it survives
             # a reconnect - only reset here happens on mode switch above.
             if fb in MISHAP_EXPLANATIONS:
+                metric_key, direction = fault_metric(mode, fb)
+                value = (state.get("metrics") or {}).get(metric_key) if metric_key else None
+                # 1-based rep the fault happened in (the rep currently in progress);
+                # None for hold exercises, which have no reps.
+                rep_index = None if mode in HOLD_MODES else session["reps"].get(mode, 0) + 1
+
                 if fb == session["fault_candidate"]:
                     session["fault_streak"] += 1
                 else:
+                    await _flush_fault(session)
+                    _reset_fault_tracking(session)
                     session["fault_candidate"] = fb
                     session["fault_streak"] = 1
+
+                session["fault_worst"] = _worse(session["fault_worst"], value, direction)
+                session["fault_dirty"] = session["fault_logged"]
+
+                # The same fault carrying on into the NEXT rep is a new affected
+                # rep - log it again so the report can say "reps 3, 4 and 5".
+                if session["fault_logged"] and rep_index != session["fault_rep"]:
+                    await _flush_fault(session)
                     session["fault_logged"] = False
+                    session["fault_worst"] = value
 
                 if session["fault_streak"] >= FAULT_MIN_STREAK and not session["fault_logged"]:
                     if session_id:
-                        await asyncio.to_thread(log_fault, session_id, mode, fb)
+                        session["fault_row"] = await asyncio.to_thread(
+                            log_fault, session_id, mode, fb, rep_index, session["fault_worst"])
                     session["fault_logged"] = True
+                    session["fault_rep"] = rep_index
+                    session["fault_dirty"] = False
             else:
-                session["fault_candidate"] = None
-                session["fault_streak"] = 0
-                session["fault_logged"] = False
+                await _flush_fault(session)
+                _reset_fault_tracking(session)
+
+            # The coach also gets the landmarks (and the body side the engine is
+            # reading) so it can check a fault's joints were really visible
+            # before SPEAKING about it. What is logged above is unchanged.
+            voice_cue = session["coach"].observe(
+                fb, clr, rep_completed, is_hold=mode in HOLD_MODES,
+                landmarks=landmarks, mode=mode, side=(state or {}).get("side"))
 
             # Convert BGR (OpenCV) color to Hex or RGB string for CSS
             css_color = f"rgb({clr[2]}, {clr[1]}, {clr[0]})"
@@ -178,6 +295,9 @@ async def process_frame(websocket):
                 "mode": mode,
                 "repCompleted": rep_completed,
                 "plankHoldDelta": round(plank_hold_delta, 3),
+                # None on almost every frame; {"text", "kind", "urgent", "source",
+                # "id", "ttl"} when the coach has a line to say (voice_coach.py).
+                "voiceCue": voice_cue,
             }
 
             await websocket.send(json.dumps(response))
@@ -208,6 +328,11 @@ async def handle_http_request(connection, request):
             "exercises": EXERCISES,
             "repBasedModes": sorted(REP_TRANSITIONS.keys()),
         })
+
+    if path == "/form-guide":
+        # Correct-form guide for every plannable exercise (form_reference.py).
+        # Numeric checkpoints come from the engine's calibrated thresholds.
+        return _json_response(200, "OK", guide_payload())
 
     if path == "/reports":
         os.makedirs(REPORTS_DIR, exist_ok=True)
@@ -284,10 +409,14 @@ async def handle_http_request(connection, request):
 
 async def main():
     init_db()
+    # Build the RAG index in the background right away, so the first plan or
+    # chat request doesn't have to wait for it (see rag.warm_up).
+    from rag import warm_up
+    asyncio.get_running_loop().run_in_executor(None, warm_up)
     # open_timeout bounds the whole opening handshake, which includes handle_http_request -
     # the default 10s is fine for a websocket handshake but too short for /plan, which calls
-    # out to Gemini and can take longer than that.
-    async with websockets.serve(process_frame, "localhost", 8000, process_request=handle_http_request, open_timeout=60):
+    # out to Gemini (with retries and a backup model when it is busy - gemini_util.py).
+    async with websockets.serve(process_frame, "localhost", 8000, process_request=handle_http_request, open_timeout=120):
         print("Python Fitness Engine WebSocket Server running on ws://localhost:8000")
         await asyncio.Future()  # run forever
 

@@ -12,8 +12,13 @@ visible. Measured across all 22 recordings, several do not:
                        a hip hinge is close to invisible in 2D.
   * T bar row.csv    - elbow angle varies by 15 degrees across the entire recording;
                        the pull simply is not in the data.
-  * Benchpress.csv   - mean elbow visibility 0.13 (torso occludes the arms).
-  * Tricep pushdowns - mean elbow visibility 0.11, wrist 0.19.
+  * Benchpress.csv   - RIGHT elbow mean visibility 0.13 (the torso hides the far
+                       arm); the near, left elbow is at 0.80.
+  * Tricep pushdowns - RIGHT elbow 0.11, wrist 0.19; left elbow 0.89.
+
+The visibility check is applied to the side a target is actually derived from
+(the more visible side of the recording), and both sides' visibility is kept in
+the Calibration record so the choice is inspectable.
 
 Averaging the extremes of those still returns a number. It is just not a number
 that means anything, and a form checker built on it gives confident wrong
@@ -84,11 +89,17 @@ def dominant_side(frames, names):
 class Calibration:
     """One threshold plus the evidence behind it."""
     value: float
-    source: str            # "golden" or "fallback"
+    source: str            # "golden", "clamped" or "fallback"
     reason: str
-    observed_range: float = 0.0
-    visibility: float = 0.0
+    observed_range: float = 0.0   # range of motion on the side used
+    visibility: float = 0.0       # mean visibility of the joints on the side used
     frames: int = 0
+    side: str = ""                # side the target was derived from ("l" / "r")
+    vis_l: float = 0.0            # mean visibility of the same joints, left side
+    vis_r: float = 0.0            # ...and right side
+    joints: tuple = ()
+    mode: str = ""
+    derived: float = None         # value before clamping (None if not derived)
 
     def __float__(self):
         return float(self.value)
@@ -118,13 +129,14 @@ def calibrate_angle(csv_name, a, b, c, mode, fallback, side=None,
     of the extreme rather than the single extreme frame, so one glitched frame
     cannot define the target.
 
-    A robust percentile estimator (5th/95th) was measured as an alternative and
-    REJECTED: for slow movements the athlete spends few frames at the endpoint,
-    so a percentile systematically under-reports the range actually achieved.
-    On Leg extension.csv the 95th percentile is 128 degrees where the lift
-    genuinely reaches 157 - a target that would coach the user to stop 30
-    degrees short of full extension every rep. A target should describe what a
-    good rep REACHES, which is an extreme, not a typical value.
+    A percentile estimator (5th/95th) was considered and not adopted: the
+    athlete spends few frames at the endpoint, so a percentile under-reports
+    the range a good rep reaches. The near-extreme mean has the opposite
+    weakness: when only one frame lies within 10 degrees of the extreme, that
+    frame IS the target. On Leg extension.csv the 157-degree top is a single
+    glitch frame (its neighbours read 103 and 116), so that spec overrides it
+    with its documented 160-degree fallback; the hip-thrust bottom (32.7
+    degrees) also rests on a single frame.
 
     `plausible` is an optional (lo, hi) anatomical window. A derived value
     outside it is clamped and labelled, which catches the case where the
@@ -136,19 +148,27 @@ def calibrate_angle(csv_name, a, b, c, mode, fallback, side=None,
     path = os.path.join(GOLDEN_DIR, csv_name) if csv_name else None
     frames = read_frames(path) if path else []
     if not frames:
-        return Calibration(fallback, "fallback", f"no usable recording at {csv_name}")
+        return Calibration(fallback, "fallback", f"no usable recording at {csv_name}",
+                           joints=(a, b, c), mode=mode)
 
     # side=None means "read whichever side of the body the camera actually saw".
     # The original config.py hardcoded the RIGHT side for every extraction, which
     # is measurably the wrong half of several recordings - Squats.csv's right leg
     # sits at 0.36 mean visibility, so the shipped squat depth threshold was
     # derived from a leg MediaPipe was mostly guessing at.
+    # All three checks below (clean frames, range of motion, visibility) are
+    # computed on this side - the side the target is derived from.
+    vis_by_side = {s: float(np.mean([Landmarks(f, s).mean_visibility([a, b, c]) for f in frames]))
+                   for s in ("l", "r")}
     side = side or dominant_side(frames, [a, b, c])
-    vis = float(np.mean([Landmarks(f, side).mean_visibility([a, b, c]) for f in frames]))
+    vis = vis_by_side[side]
     angles = angle_series(frames, a, b, c, side, valid)
+    evidence = dict(frames=len(frames), side=side, vis_l=vis_by_side["l"], vis_r=vis_by_side["r"],
+                    joints=(a, b, c), mode=mode)
 
     if len(angles) < 20:
-        return Calibration(fallback, "fallback", "too few clean frames", 0.0, vis, len(frames))
+        return Calibration(fallback, "fallback", f"too few clean frames ({len(angles)} < 20)",
+                           0.0, vis, **evidence)
 
     observed_range = float(max(angles) - min(angles))
 
@@ -156,13 +176,13 @@ def calibrate_angle(csv_name, a, b, c, mode, fallback, side=None,
         return Calibration(
             fallback, "fallback",
             f"joints not visible in recording (mean visibility {vis:.2f} < {min_visibility:.2f})",
-            observed_range, vis, len(frames),
+            observed_range, vis, **evidence,
         )
     if mode != "static" and observed_range < min_range:
         return Calibration(
             fallback, "fallback",
             f"joint barely moves in recording (range {observed_range:.0f} deg < {min_range:.0f} deg)",
-            observed_range, vis, len(frames),
+            observed_range, vis, **evidence,
         )
 
     if mode == "flexion":
@@ -182,10 +202,68 @@ def calibrate_angle(csv_name, a, b, c, mode, fallback, side=None,
                 clamped, "clamped",
                 f"derived {value:.0f} deg is outside the plausible {lo_p:.0f}-{hi_p:.0f} deg "
                 f"window (likely camera-angle foreshortening); clamped to {clamped:.0f}",
-                observed_range, vis, len(frames),
+                observed_range, vis, derived=value, **evidence,
             )
 
-    return Calibration(value, "golden", "derived from recording", observed_range, vis, len(frames))
+    return Calibration(value, "golden", "derived from recording", observed_range, vis,
+                       derived=value, **evidence)
+
+
+def calibrate_metric(csv_name, fn, mode, fallback, joints, min_range, scale=None, scale_tol=0.20,
+                     min_visibility=MIN_LANDMARK_VISIBILITY, tol_frac=0.10, plausible=None):
+    """calibrate_angle for a metric that is not a joint angle (e.g. a distance
+    ratio), with the same three acceptance checks and the same labels.
+
+    fn(L) -> float over a frame's Landmarks. joints are EXPLICITLY sided
+    landmark names ("l_wrist", "r_wrist", ...) whose mean visibility must reach
+    min_visibility. scale(L) -> float is the length the metric is normalised
+    by; frames whose scale is more than scale_tol away from the recording's
+    median are tracking glitches and are dropped before anything is measured
+    (the role the 20-180 deg window plays for angles).
+    Flexion/extension use the mean of the values within tol_frac of the
+    observed range from the extreme - the ratio equivalent of "within 10 deg".
+    """
+    frames = read_frames(os.path.join(GOLDEN_DIR, csv_name)) if csv_name else []
+    evidence = dict(frames=len(frames), side="both", joints=tuple(joints), mode=mode)
+    if not frames:
+        return Calibration(fallback, "fallback", f"no usable recording at {csv_name}", **evidence)
+    L = [Landmarks(f, "r") for f in frames]
+    vis = float(np.mean([l.mean_visibility(list(joints)) for l in L]))
+    evidence.update(vis_l=float(np.mean([l.mean_visibility([j for j in joints if j.startswith("l_")])
+                                         for l in L])),
+                    vis_r=float(np.mean([l.mean_visibility([j for j in joints if j.startswith("r_")])
+                                         for l in L])))
+    if scale is not None:
+        med = float(np.median([scale(l) for l in L]))
+        L = [l for l in L if abs(scale(l) - med) <= scale_tol * med]
+    values = [fn(l) for l in L]
+    if len(values) < 20:
+        return Calibration(fallback, "fallback", f"too few clean frames ({len(values)} < 20)",
+                           0.0, vis, **evidence)
+    observed_range = float(max(values) - min(values))
+    if vis < min_visibility:
+        return Calibration(fallback, "fallback",
+                           f"joints not visible in recording (mean visibility {vis:.2f} < "
+                           f"{min_visibility:.2f})", observed_range, vis, **evidence)
+    if mode != "static" and observed_range < min_range:
+        return Calibration(fallback, "fallback",
+                           f"metric barely moves in recording (range {observed_range:.2f} < "
+                           f"{min_range:.2f})", observed_range, vis, **evidence)
+    tol = tol_frac * observed_range
+    if mode == "flexion":
+        value = float(np.mean([v for v in values if v < min(values) + tol]))
+    elif mode == "extension":
+        value = float(np.mean([v for v in values if v > max(values) - tol]))
+    else:
+        value = float(np.mean(values))
+    if plausible and not (plausible[0] <= value <= plausible[1]):
+        clamped = min(max(value, plausible[0]), plausible[1])
+        return Calibration(clamped, "clamped",
+                           f"derived {value:.2f} is outside the plausible {plausible[0]:.2f}-"
+                           f"{plausible[1]:.2f} window; clamped to {clamped:.2f}",
+                           observed_range, vis, derived=value, **evidence)
+    return Calibration(value, "golden", "derived from recording", observed_range, vis,
+                       derived=value, **evidence)
 
 
 def measure_visibility(csv_name, names):
@@ -198,7 +276,7 @@ def measure_visibility(csv_name, names):
     return float(np.mean([Landmarks(f, side).mean_visibility(names) for f in frames]))
 
 
-def build_phase_reference(csv_name, phase, value, bin_size=15, min_samples=2):
+def build_phase_reference(csv_name, phase, value, bin_size=15, min_samples=2, names=()):
     """Builds a phase-indexed (lo, hi, mean, stdev) table of what `value` looks
     like at each point in a correct rep, where `phase` locates you within the rep.
 
@@ -209,11 +287,18 @@ def build_phase_reference(csv_name, phase, value, bin_size=15, min_samples=2):
     earlier flat elbow-depth check failed.
 
     phase and value are (L -> float) callables over a frame's Landmarks.
+
+    names: the UNSIDED landmarks phase/value read (e.g. "elbow"). They are
+    resolved against the recording's more visible side, the same side the
+    engine reads live. Callers that only use explicitly sided names ("r_elbow",
+    "l_elbow") pass nothing. (Previously this always called
+    dominant_side(frames, []), which scores both sides 1.0 and so always chose
+    the RIGHT side - for Benchpress.csv the far arm, elbow visibility 0.13.)
     """
     frames = read_frames(os.path.join(GOLDEN_DIR, csv_name)) if csv_name else []
     if not frames:
         return []
-    side = dominant_side(frames, [])
+    side = dominant_side(frames, list(names)) if names else "r"
     phases, values = [], []
     for f in frames:
         L = Landmarks(f, side)

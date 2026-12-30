@@ -216,8 +216,39 @@ def asymmetry(a, b, c):
     return fn
 
 
+def torso_length(L):
+    """2D distance from the hip midpoint to the shoulder midpoint - a body
+    length that does not change during arm movements, used to normalise
+    distances so they do not depend on how far the user is from the camera."""
+    sx = (L.x("l_shoulder") + L.x("r_shoulder")) / 2
+    sy = (L.y("l_shoulder") + L.y("r_shoulder")) / 2
+    hx = (L.x("l_hip") + L.x("r_hip")) / 2
+    hy = (L.y("l_hip") + L.y("r_hip")) / 2
+    return float(np.hypot(sx - hx, sy - hy))
+
+
+def hand_spread_value(L):
+    """Horizontal distance between the two wrists, in torso lengths. A chest
+    fly is horizontal adduction: from the front or at an angle it shows up in
+    the image as the hands moving apart and together, not as a change in any
+    single joint angle."""
+    t = torso_length(L)
+    return abs(L.x("l_wrist") - L.x("r_wrist")) / t if t > 1e-6 else 0.0
+
+
+def hand_spread():
+    return lambda L, M, S, P: hand_spread_value(L)
+
+
 def visibility(*names):
     return lambda L, M, S, P: L.mean_visibility(list(names))
+
+
+def min_visibility(*names):
+    """Visibility of the LEAST visible of these landmarks. Use this, not the
+    mean, when every one of them must really be seen: a mean lets clearly
+    visible joints carry a hidden one."""
+    return lambda L, M, S, P: float(min(L.v(n) for n in names))
 
 
 def smoothed(key, inner, alpha=0.8):
@@ -304,3 +335,53 @@ def delta(key, metric_key):
 def gap(metric_key, baseline_key):
     """baseline - current, for drift checks built on running_extreme."""
     return lambda L, M, S, P: M[baseline_key] - M[metric_key]
+
+
+def facing(L):
+    """+1 if the athlete faces toward +x in the image, -1 toward -x. From a
+    side view the toes point the way they face (the feet stay planted, unlike
+    the head); falls back to nose-vs-ear when the feet are not seen."""
+    if min(L.v("foot"), L.v("heel")) >= 0.5:
+        dx = L.x("foot") - L.x("heel")
+    else:
+        dx = L.x("nose") - L.x("ear")
+    return 1.0 if dx >= 0 else -1.0
+
+
+# Shoulders further apart than this fraction of the torso = the athlete is
+# turned toward (or away from) the camera. Side-on they nearly overlap.
+SIDE_ON_MAX_SPREAD = 0.4
+
+
+def signed_back_lean():
+    """Degrees the hip->shoulder line tilts BACKWARD from vertical (shoulders
+    behind the hips relative to the way the athlete faces); negative = leaning
+    forward. segment_lean() is sign-free and cannot tell the two apart, which
+    made "leaning back at lockout" impossible to detect - a lean in either
+    direction reads the same.
+
+    Only meaningful side-on. Filmed from the front, the shoulder sits outside
+    the hip simply because shoulders are wider than hips (the reference
+    deadlift clip read as "leaning back" this way), so that view returns 0."""
+    def fn(L, M, S, P):
+        torso = float(np.hypot(L.x("shoulder") - L.x("hip"), L.y("shoulder") - L.y("hip")))
+        if abs(L.x("l_shoulder") - L.x("r_shoulder")) > SIDE_ON_MAX_SPREAD * max(torso, 1e-6):
+            return 0.0
+        back = -facing(L) * (L.x("shoulder") - L.x("hip"))
+        up = L.y("hip") - L.y("shoulder")
+        return float(np.degrees(np.arctan2(back, max(up, 1e-6))))
+    return fn
+
+
+def hip_sag(a, b, c):
+    """Signed bend at b away from the straight line a->c, in degrees:
+    positive = b sits BELOW the line (hips sagging toward the floor),
+    negative = above it (hips piked up). Image y grows downward."""
+    def fn(L, M, S, P):
+        bend = 180.0 - calculate_angle(L.p(a), L.p(b), L.p(c))
+        (ax, ay), (bx, by), (cx, cy) = L.p(a), L.p(b), L.p(c)
+        if abs(cx - ax) < 1e-6:
+            return 0.0
+        line_y = ay + (cy - ay) * (bx - ax) / (cx - ax)
+        return float(bend if by > line_y else -bend)
+    return fn
