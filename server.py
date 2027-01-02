@@ -11,7 +11,7 @@ from websockets.http11 import Response
 
 load_dotenv()
 
-from engine import EXERCISES, HOLD_MODES, REP_TRANSITIONS, analyze_frame, new_state
+from engine import EXERCISES, HOLD_MODES, REP_TRANSITIONS, SPECS, analyze_frame, new_state
 from exercise_specs import PLANK_SETUP
 from db import init_db, log_fault, update_fault_measured
 from form_reference import fault_metric, guide_payload
@@ -298,6 +298,10 @@ async def process_frame(websocket):
                 # None on almost every frame; {"text", "kind", "urgent", "source",
                 # "id", "ttl"} when the coach has a line to say (voice_coach.py).
                 "voiceCue": voice_cue,
+                # This frame's measured values (joint angles etc., by metric name)
+                # and the body side read - the workout HUD charts and checks them.
+                "metrics": (state or {}).get("metrics") or {},
+                "side": (state or {}).get("side"),
             }
 
             await websocket.send(json.dumps(response))
@@ -327,6 +331,15 @@ async def handle_http_request(connection, request):
         return _json_response(200, "OK", {
             "exercises": EXERCISES,
             "repBasedModes": sorted(REP_TRANSITIONS.keys()),
+            # mode -> {work, rest}: a rep completes on the worked -> rest stage change.
+            "repTransitions": {k: {"work": w, "rest": r} for k, (w, r) in REP_TRANSITIONS.items()},
+            # Each exercise's numeric thresholds (calibrated targets, limits),
+            # so the HUD's per-rep checks use the engine's own numbers.
+            "params": {
+                k: {p: v for p, v in s.params.items()
+                    if isinstance(v, (int, float)) and not isinstance(v, bool)}
+                for k, s in SPECS.items()
+            },
         })
 
     if path == "/form-guide":

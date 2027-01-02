@@ -247,6 +247,27 @@ FAULT_PHRASES = {
     # ------------------------------------------------------------------
     # Range of motion (only spoken when a rep never reached its target)
     # ------------------------------------------------------------------
+    "HALF REP - GO DEEPER": {
+        "first": ["That one was too shallow to count.",
+                  "Go down until your thighs are level.",
+                  "Sink lower next time so it counts."],
+        "again": ["Hips down to knee height on this one.",
+                  "A deeper squat this time, please."],
+    },
+    "HALF REP - CHIN OVER THE BAR": {
+        "first": ["That one stopped short of the bar.",
+                  "Pull until your chin clears the bar.",
+                  "Get your chin over the bar so it counts."],
+        "again": ["Chin over the bar on this one.",
+                  "All the way up to the bar this time."],
+    },
+    "HALF REP - HIPS ALL THE WAY UP": {
+        "first": ["That one stopped short of the top.",
+                  "Drive your hips all the way up.",
+                  "Lift until your body is flat so it counts."],
+        "again": ["Hips all the way up on this one.",
+                  "Finish flat at the top this time."],
+    },
     "GO LOWER": {
         "first": ["Go a little deeper on the next one.",
                   "Try to sink a bit lower.",

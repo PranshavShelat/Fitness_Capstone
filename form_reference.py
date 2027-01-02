@@ -460,8 +460,8 @@ def _d(v):
 
 _CHECKPOINTS = {
     "SQUAT": lambda P: [
-        f"Knee angle at the bottom: about {_d(P['TARGET'])} (thighs roughly level with the floor).",
-        f"Too deep: knee angle closing past {_d(P['BUF_MIN'])}.",
+        f"Knee angle at the bottom: about {_d(P['TARGET'])} (thighs roughly level with the floor), "
+        "or hips down to about knee height.",
         f"Upper body lean from vertical: ideally under {_d(P['BACK_PERFECT_MAX'])}; "
         f"over {_d(P['BACK_WARNING_MAX'])} is flagged.",
         f"Knees at least {P['KNEE_WIDTH_RATIO'] * 100:.0f}% as wide apart as the hips.",
@@ -491,23 +491,26 @@ _CHECKPOINTS = {
     ],
     "BICEP": lambda P: [
         f"Elbow angle at the top: about {_d(P['TARGET'])}.",
-        f"Elbow stays at your side: upper arm within {_d(P['FLARE_MAX'])} of the torso.",
+        f"Elbow stays at your side: it moves no more than {_d(P['FLARE_RISE_MAX'])} "
+        "out or forward from where it hangs.",
         f"Arm straightens to above {_d(P['EXTENDED'])} at the bottom.",
     ],
     "HAMMER": lambda P: [
         f"Elbow angle at the top: about {_d(P['TARGET'])}.",
-        f"Elbow stays at your side: upper arm within {_d(P['FLARE_MAX'])} of the torso.",
+        f"Elbow stays at your side: it moves no more than {_d(P['FLARE_RISE_MAX'])} "
+        "out or forward from where it hangs.",
     ],
     "LATERAL": lambda P: [
         f"Arms at shoulder height read about 100-110 deg on camera (the torso line slopes in toward the hips).",
         f"Rep counts once the arm passes {_d(P['TARGET_UP'] - P['BUFFER'])}; too high: above {_d(P['HIGH_MAX'])}.",
-        f"Elbows nearly straight: above {_d(P['ELBOW_MIN'])}.",
+        f"Elbows nearly straight once the arm is raised: above {_d(P['ELBOW_MIN'])}.",
     ],
     "PRESS": lambda P: [
         f"Start: elbows bent about {_d(P['TARGET_START'])}, weights at shoulder height.",
         f"Top: arms near straight, about {_d(P['TARGET_EXTENSION'])}.",
         f"Torso lean: under {_d(P['BACK_LEAN_MAX'])}.",
-        f"Left/right elbow difference: under {_d(P['ASYM_MAX'])}.",
+        f"Both hands at the same height near the top: within {P['WRIST_ASYM_MAX'] * 100:.0f}% "
+        "of an upper-arm length.",
     ],
     "RDL": lambda P: [
         f"Hip angle at the bottom: about {_d(P['HIP_BOTTOM'])}; below {_d(P['HIP_FLOOR'])} is too low.",
@@ -566,8 +569,8 @@ FAULT_MEASURES = {
         "limit": lambda P: (P["FLARE_MAX"], f"under {_d(P['FLARE_MAX'])}"),
     },
     "TUCK ELBOWS IN": {
-        "metric": "flare", "worst": "max", "what": "Elbow angle forward of the torso",
-        "limit": lambda P: (P["FLARE_MAX"], f"under {_d(P['FLARE_MAX'])}"),
+        "metric": "flare_rise", "worst": "max", "what": "Elbow moved out or forward from its resting position",
+        "limit": lambda P: (P["FLARE_RISE_MAX"], f"under {_d(P['FLARE_RISE_MAX'])}"),
     },
     "TOO WIDE (SHOULDER CAPSULE STRAIN)": {
         "metric": "spread", "worst": "max", "what": "Hand spread (as % of torso length)", "pct": True,
@@ -578,8 +581,9 @@ FAULT_MEASURES = {
         "limit": lambda P: (P["HIGH_MAX"], f"under {_d(P['HIGH_MAX'])} (shoulder height reads about 100-110 deg on camera)"),
     },
     "UNEVEN PRESS (BALANCE ARMS)": {
-        "metric": "asym", "worst": "max", "what": "Left/right elbow angle difference",
-        "limit": lambda P: (P["ASYM_MAX"], f"under {_d(P['ASYM_MAX'])}"),
+        "metric": "wrist_asym", "worst": "max", "what": "Hand height difference (as % of upper-arm length)",
+        "pct": True,
+        "limit": lambda P: (P["WRIST_ASYM_MAX"], f"under {P['WRIST_ASYM_MAX'] * 100:.0f}%"),
     },
     "KEEP TORSO UPRIGHT (DON'T LEAN)": {
         "metric": "back", "worst": "max", "what": "Torso lean",

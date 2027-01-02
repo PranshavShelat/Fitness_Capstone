@@ -10,10 +10,11 @@ Here every exercise supplies only what actually differs between exercises, and
 cross-cutting concerns - side selection, visibility gating, rep counting, fault
 priority - are implemented once and therefore behave identically everywhere.
 """
+import math
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from pose_math import Landmarks, pick_side
+from pose_math import SIDED, Landmarks, calculate_angle, pick_side
 
 # OpenCV BGR tuples - the web layer converts these to CSS in server.py.
 WHITE = (255, 255, 255)
@@ -56,6 +57,141 @@ SIDE_SWITCH_FRAMES = 6
 #    has actually been seen - except for exercises whose natural start IS the
 #    worked position (spec.starts_in_work: the shoulder press begins with the
 #    weights at the shoulders).
+# 5. A limb pointing at the camera (see robust_angle). A 2D joint angle is
+#    measured between the two segments' directions IN THE PICTURE. When one
+#    segment points at the lens its picture shrinks to a few pixels and its
+#    direction flips within one frame: a front-view curl read elbow 171 -> 175
+#    -> 6 deg in two frames (btc_bc38) and a front-view squat's knee 164 -> 33
+#    deg (crawl_sq3), which reads as an instant rep - "too quick" tempo, stages
+#    and depth from one frame. Each segment's projected length is compared with
+#    the longest it has recently been (its learned length); the ratio r says
+#    how far it is turned out of the picture. While r is small the angle is
+#    estimated as if the OTHER segment stays in the picture plane:
+#    cos(angle) = cos(2D angle) * r, the exact 3D angle in that case, which
+#    passes smoothly through 90 deg as the segment swings through the camera
+#    axis. (MediaPipe's own z is no help here: on btc_bc38 it puts the hanging
+#    forearm 50 deg toward the camera, so a 3D angle from it reads 85-155 deg
+#    with the arm straight.)
+#    - r < SEG_DEGENERATE: the 2D direction is noise; the estimate is used.
+#    - On the way in it is blended with the 2D angle between SEG_DEGENERATE and
+#      SEG_BLEND_TO. Both lie under 0.5625, the most a straight segment can
+#      shrink from turning WITHIN the picture (x and y are normalised by the two
+#      sides of a 16:9 frame), so a limb that only rotates in the picture plane,
+#      as in a side view, keeps its plain 2D angle.
+#    - A segment that comes OUT of the degenerate zone pointing the opposite way
+#      to how it went in (the thigh of a front-view squat: up from the knee
+#      before, down after) has passed through the camera axis and points away
+#      behind the joint. There even a moderately short segment gives a wrong 2D
+#      angle - at the bottom of a deep front squat the hips sit below the knees
+#      and the knee reads 7 deg in 2D against ~60 estimated, with the thigh at
+#      0.67 of its standing length - so the estimate is kept, fading out between
+#      SEG_FLIP_FULL and SEG_FLIP_EXIT, until the segment is back to nearly full
+#      length or flips back. (Keeping it after EVERY degenerate passage, flipped
+#      or not, lost reps: a 45-degree squat's thigh rarely got back over 0.95,
+#      so the knee never read straight again - crawl_sq8 4 -> 1 reps.)
+#    The learned length is a running maximum of a 5-frame median (one glitch
+#    frame cannot set it) relaxing by SEG_LEN_DECAY a frame, so stepping back
+#    from the camera re-baselines it; ratios are also taken relative to the
+#    joint's longer segment, so a zoom cut is not foreshortening (see
+#    _joint_angle). Only the curl elbow and the squat knee use
+#    it (exercise_specs fs_angle): bench presses, push-ups, pulldowns and the
+#    press, filmed end-on or at 45 degrees with a segment foreshortened most of
+#    the time, have thresholds tuned on the 2D angle and counted worse with it.
+#    Off in the parity build and whenever spec.robust is off.
+SEG_DEGENERATE = 0.30
+SEG_BLEND_TO = 0.50
+SEG_FLIP_FULL = 0.70
+SEG_FLIP_EXIT = 0.95
+SEG_LEN_DECAY = 0.997
+
+
+def _segment(L, S, joint, end):
+    """(r, unit direction) of the segment joint->end (resolved landmark names):
+    r is its projected length over its learned length. Learned at most once
+    per frame, however many angles use the segment."""
+    st = S.setdefault(f"_seg:{joint}:{end}", {"buf": [], "ref": None, "frame": None, "r": 1.0, "dir": None})
+    frame = S.get("_frame")
+    if frame is None or st["frame"] != frame:
+        st["frame"] = frame
+        dx, dy = L.x(end) - L.x(joint), L.y(end) - L.y(joint)
+        length = math.hypot(dx, dy)
+        if length > 1e-9:
+            st["dir"] = (dx / length, dy / length)
+        buf = st["buf"]
+        buf.append(length)
+        del buf[:-5]
+        if len(buf) == 5:
+            med = sorted(buf)[2]
+            ref = st["ref"]
+            st["ref"] = ref = med if ref is None or med >= ref else ref + (med - ref) * (1 - SEG_LEN_DECAY)
+            st["r"] = min(1.0, length / ref) if ref > 1e-9 else 1.0
+    return st["r"], st["dir"]
+
+
+def _foreshortening(S, key, r, direction):
+    """Weight of the foreshortening estimate for one segment of one joint
+    angle, from its scale-corrected length ratio r (check 5)."""
+    st = S.setdefault(key, {"deg": False, "flip": False, "dir": None})
+    if r < SEG_DEGENERATE:
+        st["deg"] = True
+    else:
+        if st["deg"]:
+            st["deg"] = False
+            before = st["dir"]
+            if before and direction and before[0] * direction[0] + before[1] * direction[1] < 0:
+                st["flip"] = not st["flip"]
+        if st["flip"] and r > SEG_FLIP_EXIT:
+            st["flip"] = False
+        st["dir"] = direction
+    if st["deg"]:
+        return 1.0
+    if st["flip"]:
+        w = (SEG_FLIP_EXIT - r) / (SEG_FLIP_EXIT - SEG_FLIP_FULL)
+    else:
+        w = (SEG_BLEND_TO - r) / (SEG_BLEND_TO - SEG_DEGENERATE)
+    return max(0.0, min(1.0, w))
+
+
+def _joint_angle(L, S, a, b, c):
+    """Angle a-b-c (resolved names), corrected for a segment pointing at the
+    camera (check 5)."""
+    flat = float(calculate_angle(L.p(a), L.p(b), L.p(c)))
+    (r1, d1), (r2, d2) = _segment(L, S, b, a), _segment(L, S, b, c)
+    # Each ratio is taken relative to the longer segment's (median of 5
+    # frames): when BOTH stay short together the camera zoomed out or the
+    # lifter stepped back, and nothing is foreshortened (crawl_sq8: a zoom cut
+    # left the standing shin at 0.37 of its learned length and the knee read
+    # 136 deg standing straight). The median keeps a one-frame glitch that
+    # shrinks both (btc_bc34: elbow 12 -> 123 -> 23 deg) from passing as one.
+    ks = S.setdefault(f"_fsk:{a}:{b}:{c}", [])
+    ks.append(max(r1, r2))
+    del ks[:-5]
+    k = max(sorted(ks)[len(ks) // 2], 1e-6)
+    r1, r2 = min(1.0, r1 / k), min(1.0, r2 / k)
+    w1 = _foreshortening(S, f"_fs:{a}:{b}:{c}:1", r1, d1)
+    w2 = _foreshortening(S, f"_fs:{a}:{b}:{c}:2", r2, d2)
+    w, r = (w1, r1) if w1 >= w2 else (w2, r2)
+    if w <= 0.0:
+        return flat
+    est = math.degrees(math.acos(max(-1.0, min(1.0, math.cos(math.radians(flat)) * r))))
+    return flat + w * (est - flat)
+
+
+def robust_angle(a, b, c):
+    """pose_math.angle() for the app build: the joint angle at b on the side
+    being read, corrected for foreshortening (check 5). The other side is
+    tracked too, so its learned lengths are current if the reading side
+    switches."""
+    def on(side):
+        return tuple(f"{side}_{n}" if n in SIDED else n for n in (a, b, c))
+
+    def fn(L, M, S, P):
+        if S.get("_frame") is None:     # spec.robust is off: the plain 2D angle
+            return calculate_angle(*(L.p(n) for n in on(L.side)))
+        _joint_angle(L, S, *on("l" if L.side == "r" else "r"))
+        return _joint_angle(L, S, *on(L.side))
+    return fn
+
 
 def _hidden(L, name):
     """True if MediaPipe is only guessing this joint: low visibility, or outside
@@ -68,9 +204,20 @@ def _hidden(L, name):
     return off_frame and v < OFFFRAME_MIN_VISIBILITY
 
 
-def _adaptive_thresholds(a, M, S):
+def _adaptive_thresholds(a, M, S, P=None):
     """Update the running range of `a.metric` and return (rest_thr, work_thr),
-    or None while the observed range is still below `a.min_range`."""
+    or None while the observed range is still below `a.min_range`. The rest
+    threshold is bounded by the spec param `a.rest_limit`, if set."""
+    thr = _learned_thresholds(a, M, S)
+    if thr is None or not a.rest_limit or P is None:
+        return thr
+    rest, work = thr
+    limit = P[a.rest_limit]
+    return (min(rest, limit) if a.work_high else max(rest, limit)), work
+
+
+def _learned_thresholds(a, M, S):
+    """The (rest_thr, work_thr) pair learned from the observed range alone."""
     buf = S.setdefault("_ad_buf", [])
     buf.append(float(M[a.metric]))
     del buf[:-5]
@@ -189,6 +336,13 @@ class AdaptiveRange:
     # hip thrust) is forgotten within a few seconds instead of holding the
     # learned range open long enough to miss shallower reps.
     window: int = 0
+    # Optional: name of a spec param the learned REST threshold may never be
+    # easier than (never below it when the rest end is high, never above it
+    # when low). Without it, fidgeting before a set - adjusting a machine seat,
+    # levers moving - teaches a small range and counts as reps: a machine press
+    # counted 6 phantom reps at elbow 79-103 deg during setup. With it, a
+    # counted rep must still return all the way to a real start position.
+    rest_limit: str = ""
 
 
 @dataclass
@@ -247,6 +401,10 @@ def analyze(spec, landmarks, state):
     if state is None or state.get("stage", "__missing__") == "__missing__":
         state = spec.initial_state()
     S = state.setdefault("vars", {})
+    if spec.robust:
+        # Frames analysed, including those a hidden joint pauses: robust_angle
+        # learns once per frame, and a metric can tell tracking was lost.
+        S["_frame"] = S.get("_frame", 0) + 1
 
     if spec.side == "auto":
         side = pick_side(landmarks, list(spec.reads))
@@ -306,7 +464,7 @@ def analyze(spec, landmarks, state):
         r = spec.rep
         wanted = stage
         is_rest, is_work = r.rest_when, r.work_when
-        thr = _adaptive_thresholds(r.adaptive, M, S) if r.adaptive and spec.robust else None
+        thr = _adaptive_thresholds(r.adaptive, M, S, P) if r.adaptive and spec.robust else None
         if thr:
             rest_thr, work_thr = thr
             v = M[r.adaptive.metric]

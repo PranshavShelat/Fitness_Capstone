@@ -1,9 +1,13 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import SummaryScreen from './SummaryScreen';
-// MediaPipe is loaded via CDN in index.html to avoid Vite ESM compatibility issues
-const { Pose, POSE_CONNECTIONS } = window;
-const { Camera } = window;
-const { drawConnectors, drawLandmarks } = window;
+// Camera + pose tracking: the MediaPipe Tasks API (@mediapipe/tasks-vision), bundled by Vite.
+import { startPoseTracking } from './workout/pose';
+import useWorkoutHud, { toneFromColor } from './workout/useWorkoutHud';
+import CameraStage from './workout/CameraStage';
+import OccludedChip from './workout/components/OccludedChip';
+import HudPanel, { RepStrip } from './workout/components/HudPanel';
+import CoachBanner from './workout/components/CoachBanner';
+import { isNum, scoreTone } from './workout/components/tones';
 
 // The exercise list and which of them count reps are fetched from the backend
 // (GET /exercises), which derives both from the exercise specs themselves - so
@@ -162,24 +166,6 @@ function downloadPdfFromBase64(filename, base64) {
   URL.revokeObjectURL(url);
 }
 
-// The engine colours its feedback in raw RGB (green / yellow / orange / red /
-// white). On a light UI those are unreadable as text, so map them to the app's
-// form-quality tones instead: good, careful, fix-this, or neutral coaching.
-function feedbackTone(rgb) {
-  const m = /rgb\((\d+),\s*(\d+),\s*(\d+)\)/.exec(rgb || '');
-  const [r, g, b] = m ? m.slice(1).map(Number) : [255, 255, 255];
-  if (g > 200 && r < 100) {
-    return { label: 'Good form', icon: '\u2713', dot: 'bg-good', pill: 'bg-good-soft', labelText: 'text-good' };
-  }
-  if (r > 200 && g < 100) {
-    return { label: 'Fix this now', icon: '!', dot: 'bg-bad', pill: 'bg-bad-soft', labelText: 'text-bad' };
-  }
-  if (r > 200 && b < 100) { // orange or yellow
-    return { label: 'Careful', icon: '\u2022', dot: 'bg-warn', pill: 'bg-warn-soft', labelText: 'text-warn' };
-  }
-  return { label: 'Coach', icon: '\u2726', dot: 'bg-primary', pill: 'bg-surface', labelText: 'text-primary' };
-}
-
 // "KNEES CAVING IN! (PUSH OUT)" -> "Knees caving in! (push out)" - the engine
 // shouts in capitals; sentence case reads friendlier and is easier to scan.
 function friendlyFeedback(text) {
@@ -187,6 +173,85 @@ function friendlyFeedback(text) {
   if (t !== t.toUpperCase()) return t;
   const lower = t.toLowerCase();
   return lower.charAt(0).toUpperCase() + lower.slice(1);
+}
+
+// How to stand for each exercise, so the camera can read it. Side-on moves are
+// judged from the side, the standing shoulder lifts from the front. Used for the
+// "pick up where you left off" hints; the tracker's own hud.viewHint wins if it has one.
+const VIEW_HINTS = {
+  SQUAT: 'Stand side-on, whole body in view',
+  BICEP: 'Stand side-on, whole body in view',
+  HAMMER: 'Stand side-on, whole body in view',
+  LATERAL: 'Face the camera, arms in view',
+  PRESS: 'Face the camera, arms in view',
+};
+const viewHintFor = (mode, hud) => hud?.viewHint || VIEW_HINTS[mode] || 'Get your whole body in view';
+
+// Screen-reader announcements (the one polite live region): at most one every
+// ANNOUNCE_GAP_MS; a newer one replaces a waiting one.
+const ANNOUNCE_GAP_MS = 1500;
+// A rep's score is still being revised for a moment after it is counted
+// (repTracker's grace period), so its announcement waits this long.
+const REP_ANNOUNCE_DELAY_MS = 900;
+// "Paused" is only announced once the pause has lasted this long, so a
+// one-frame dropout doesn't make the screen reader chatter.
+const PAUSE_ANNOUNCE_MS = 1000;
+// No person in the frame for this long -> the camera card asks them back in.
+const NO_PERSON_MS = 1000;
+
+// Person-lock chip. A new status must hold this long before it shows, and the
+// "someone's behind you" state stays up at least OTHER_PERSON_HOLD_MS.
+const TRACKING_SETTLE_MS = 400;
+const OTHER_PERSON_HOLD_MS = 2000;
+
+// Reads pose.js's person-lock info for one frame: { people, locked, lost, switched }
+// (or a plain { lock: 'locked' | 'reacquiring' | 'lost' }). Returns
+//   'locked'        following the user
+//   'other-person'  following the user while someone else is in view
+//   'lost'          the locked user is out of view (pose.js reports no pose then,
+//                   rather than jumping onto someone else)
+//   'searching'     nobody followed yet (WorkoutView turns it into 'lost' once
+//                   the user has been locked)
+//   null            no lock info (older pose.js, or the lock is off): no chip.
+// `switched` (the lock moved to a new person after the user was gone for a few
+// seconds) needs no chip of its own: it reads as 'locked' on the new person.
+function lockStatusOf(landmarks, info) {
+  if (!info) return null;
+  if (typeof info.lock === 'string') {
+    if (info.lock === 'reacquiring') return 'other-person';
+    return info.lock === 'locked' || info.lock === 'lost' ? info.lock : null;
+  }
+  if (typeof info.locked !== 'boolean' && typeof info.lost !== 'boolean') return null;
+  const people = Number.isFinite(info.people) ? info.people : null;
+  if (!landmarks) return info.lost ? 'lost' : 'searching';
+  if (!info.locked) return null;
+  return people != null && people > 1 ? 'other-person' : 'locked';
+}
+
+// Second line of the rep counter on the video, so both numbers you check
+// mid-set are readable from across the room: the rep in progress and its live
+// score ("Rep 3 · 86"), the rep just finished while you reset, or the set score
+// between sets. Same numbers and tones as the HUD's big score.
+function counterLine(hud, reps, noPerson) {
+  if (!hud || hud.gated || noPerson) return null;
+  const cur = hud.current || {};
+  const unit = hud.hold ? 'Hold' : 'Rep'; // PLANK: each hold is a card
+  if (cur.active) {
+    if (isNum(cur.review)) {
+      const r = reps.find(x => x?.index === cur.review);
+      if (r && isNum(r.score)) return { text: `${unit} ${cur.review} \u00b7 ${Math.round(r.score)}`, tone: scoreTone(r.score) };
+    }
+    if (isNum(cur.liveScore) && isNum(cur.index)) {
+      const checks = Array.isArray(cur.checks) ? cur.checks : [];
+      const scored = checks.some(c => c?.status && c.status !== 'waiting');
+      // Nothing scored yet: no green "100" before the rep has earned it.
+      return scored
+        ? { text: `${unit} ${cur.index} \u00b7 ${Math.round(cur.liveScore)}`, tone: scoreTone(cur.liveScore) }
+        : { text: `${unit} ${cur.index} \u00b7 starting`, tone: null };
+    }
+  }
+  if (reps.length && isNum(hud.setScore)) return { text: `Set score ${Math.round(hud.setScore)}`, tone: scoreTone(hud.setScore) };
+  return null;
 }
 
 function WorkoutView({ onExit }) {
@@ -197,8 +262,8 @@ function WorkoutView({ onExit }) {
   // No exercise is selected until the user starts a session and picks one from
   // the sidebar - the picker itself is disabled until then (see exercises.map below).
   const [mode, setMode] = useState(null);
-  const [feedback, setFeedback] = useState("Loading AI Engine...");
-  const [telemetry, setTelemetry] = useState([]);
+  // The engine's latest line and the exercise it was for (null: not about one).
+  const [feedback, setFeedback] = useState({ text: 'Loading the AI engine\u2026', mode: null });
   const [color, setColor] = useState("rgb(255, 255, 255)");
   const [isVoiceEnabled, setIsVoiceEnabled] = useState(true);
 
@@ -211,6 +276,48 @@ function WorkoutView({ onExit }) {
   const [plankHoldSeconds, setPlankHoldSeconds] = useState(0);
   const [reportStatus, setReportStatus] = useState('idle'); // 'idle' | 'generating' | 'error'
   const [reportError, setReportError] = useState('');
+  // Camera + pose model state for the camera card; bump cameraRetry to restart it.
+  const [camera, setCamera] = useState({ status: 'loading', message: '' });
+  const [cameraRetry, setCameraRetry] = useState(0);
+
+  // Coaching HUD: rep tracker, per-rep scores, overlay markers (see workout/useWorkoutHud.js).
+  const { hud, hudRef, onServerMessage, drawOverlay, pauseFrame, engineLandmarks, framing, tooClose } = useWorkoutHud({ mode, sessionActive });
+
+  // Camera stream shape (video.videoWidth / videoHeight): the camera card hugs
+  // it. A phone held upright sends a portrait stream.
+  const [aspect, setAspect] = useState(16 / 9);
+  const aspectRef = useRef(16 / 9);
+  // Nobody in the frame for a moment (landmarks null): the HUD freezes, since
+  // no frames go to the engine, so the camera card asks the user back in.
+  const [noPerson, setNoPerson] = useState(false);
+  // Person lock from pose.js (who the skeleton follows): null until pose.js reports it.
+  const [tracking, setTracking] = useState(null);
+  const lockRef = useRef({ shown: null, cand: null, candSince: 0, otherUntil: 0, everLocked: false, noneSince: null, noPerson: false });
+
+  // Desktop sidebar: folds into a narrow rail while a set is under way, so the
+  // camera gets the width; "Exercises" on the rail opens it again until the
+  // next exercise is picked.
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  // The toggle that was pressed unmounts; focus moves to its counterpart.
+  const railBtnRef = useRef(null);
+  const hideBtnRef = useRef(null);
+  const sidebarFocusRef = useRef(null); // 'rail' | 'hide' | null
+
+  // The one polite live region for screen readers (see the announce effects below).
+  const [announcement, setAnnouncement] = useState('');
+  const announceRef = useRef({ last: -1e9, timer: null, reps: 0, paused: false, pausedMode: null });
+  const announce = useCallback((text) => {
+    const a = announceRef.current;
+    clearTimeout(a.timer);
+    const wait = Math.max(0, a.last + ANNOUNCE_GAP_MS - performance.now());
+    a.timer = setTimeout(() => {
+      a.last = performance.now();
+      // Same words twice in a row still get read: clear, then set.
+      setAnnouncement('');
+      a.timer = setTimeout(() => setAnnouncement(text), 50);
+    }, wait);
+  }, []);
+  useEffect(() => () => clearTimeout(announceRef.current.timer), []);
 
   const sessionStartRef = useRef(null);
   const sessionActiveRef = useRef(false);
@@ -372,7 +479,7 @@ function WorkoutView({ onExit }) {
       socket.onopen = () => {
         console.log('Connected to Python Fitness Engine');
         setWsStatus('open');
-        setFeedback("Ready! Start a workout, then choose an exercise.");
+        setFeedback({ text: 'Ready! Start a workout, then choose an exercise.', mode: null });
       };
 
       socket.onmessage = (event) => {
@@ -394,10 +501,14 @@ function WorkoutView({ onExit }) {
 
         // On-screen text stays live per frame; the VOICE only speaks the
         // coach's occasional cue (silent on almost every frame).
-        if (data.feedback) setFeedback(data.feedback);
+        if (data.feedback) {
+          const fm = data.mode ?? null;
+          setFeedback(prev => (prev.text === data.feedback && prev.mode === fm ? prev : { text: data.feedback, mode: fm }));
+        }
         if (data.voiceCue && sessionActiveRef.current) speakerRef.current?.speak(data.voiceCue);
-        if (data.telemetry) setTelemetry(data.telemetry);
         if (data.color) setColor(data.color);
+        // The HUD reads every frame (metrics, stage, side); it re-renders at most ~12x/s.
+        onServerMessage(data);
 
         if (sessionActiveRef.current) {
           if (data.repCompleted) {
@@ -429,81 +540,166 @@ function WorkoutView({ onExit }) {
       clearTimeout(reconnectTimer);
       if (socket) socket.close();
     };
-  }, []);
+  }, [onServerMessage]); // stable - never reconnects
 
-  // Effect B: MediaPipe Pose + Camera setup (mount-once, independent of mode/voice)
+  // Effect B: camera + MediaPipe PoseLandmarker (workout/pose.js). Mount-once
+  // (re-runs only on "Try again"). Draws the HUD overlay and sends each frame's
+  // landmarks to the engine - same payload as before.
   useEffect(() => {
-    const pose = new Pose({
-      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`,
-    });
+    const video = videoRef.current;
+    if (!video) return;
+    const lock = lockRef.current;
+    Object.assign(lock, { shown: null, cand: null, candSince: 0, otherUntil: 0, everLocked: false, noneSince: null, noPerson: false });
+    setTracking(null);
+    setNoPerson(false);
 
-    pose.setOptions({
-      modelComplexity: 1,
-      smoothLandmarks: true,
-      enableSegmentation: false,
-      smoothSegmentation: false,
-      minDetectionConfidence: 0.5,
-      minTrackingConfidence: 0.5,
-    });
+    // Debounced person-lock chip: setState only when what is shown changes.
+    const updateLock = (landmarks, info, now) => {
+      let s = lockStatusOf(landmarks, info);
+      if (s === 'locked') lock.everLocked = true;
+      if (s === 'lost' && !lock.everLocked) s = 'searching';
+      if (s === 'other-person') lock.otherUntil = now + OTHER_PERSON_HOLD_MS;
+      else if (s === 'locked' && now < lock.otherUntil) s = 'other-person';
+      if (s !== lock.cand) { lock.cand = s; lock.candSince = now; }
+      if (s !== lock.shown && (s == null || now - lock.candSince >= TRACKING_SETTLE_MS)) {
+        lock.shown = s;
+        setTracking(s ? { status: s } : null);
+      }
+    };
 
-    pose.onResults((results) => {
-      const videoWidth = videoRef.current.videoWidth;
-      const videoHeight = videoRef.current.videoHeight;
+    const tracker = startPoseTracking({
+      video,
+      onStatus: (status, message) => setCamera({ status, message: status === 'ready' ? '' : message }),
+      onPose: (landmarks, info) => {
+        const { width, height } = info;
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        // Assigning width/height clears the canvas, so only do it when the size changes.
+        if (canvas.width !== width) canvas.width = width;
+        if (canvas.height !== height) canvas.height = height;
+        // info.occluded (someone else overlaps the user) pauses the scoring.
+        drawOverlay(canvas.getContext('2d'), landmarks, info);
 
-      canvasRef.current.width = videoWidth;
-      canvasRef.current.height = videoHeight;
-
-      const ctx = canvasRef.current.getContext('2d');
-      ctx.save();
-      ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
-
-      if (results.poseLandmarks) {
-        drawConnectors(ctx, results.poseLandmarks, POSE_CONNECTIONS, {
-          color: '#A99BFF',
-          lineWidth: 4,
-        });
-        drawLandmarks(ctx, results.poseLandmarks, {
-          color: '#FFD15C',
-          lineWidth: 2,
-          radius: 4,
-        });
-
+        if (width > 0 && height > 0 && Math.abs(width / height - aspectRef.current) > 0.01) {
+          aspectRef.current = width / height;
+          setAspect(width / height);
+        }
+        const now = performance.now();
+        if (landmarks) lock.noneSince = null;
+        else if (lock.noneSince == null) lock.noneSince = now;
+        const none = lock.noneSince != null && now - lock.noneSince >= NO_PERSON_MS;
+        if (none !== lock.noPerson) { lock.noPerson = none; setNoPerson(none); }
+        updateLock(landmarks, info, now);
         // No point sending frames before an exercise is chosen - the backend has no
         // analyzer to route a null mode to, and it'd just be wasted bandwidth.
-        if (modeRef.current && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        // While someone else overlaps the user, the joints they cover go to the engine
+        // as hidden (engineLandmarks); while they hide the user completely nothing is
+        // sent and pauseFrame() keeps the HUD's pause up.
+        // Sat so close that only the chest is in view (framing check): the pose model guesses
+        // the rest of the body, so nothing is sent (no phantom reps) until the user steps back.
+        if (!landmarks) pauseFrame();
+        else if (modeRef.current && !tooClose() && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
           wsRef.current.send(JSON.stringify({
             mode: modeRef.current,
-            landmarks: results.poseLandmarks,
+            landmarks: engineLandmarks(landmarks),
             session_id: sessionIdRef.current
           }));
         }
-      }
-      ctx.restore();
+      },
     });
+    tracker.ready.catch(() => { /* reported through onStatus('error') */ });
+    return () => tracker.stop();
+  }, [drawOverlay, pauseFrame, engineLandmarks, tooClose, cameraRetry]);
 
-    let camera;
-    if (videoRef.current) {
-      camera = new Camera(videoRef.current, {
-        onFrame: async () => {
-          await pose.send({ image: videoRef.current });
-        },
-        width: 1280,
-        height: 720,
-      });
-      camera.start();
-    }
-
-    return () => {
-      if (camera) camera.stop();
-      pose.close();
-    };
-  }, []);
-
-  const tone = feedbackTone(color);
+  const working = sessionActive && Boolean(mode);
   const currentName = exercises.find(ex => ex.id === mode)?.name ?? mode;
+  const railOnly = working && !sidebarOpen;
+  useEffect(() => {
+    const want = sidebarFocusRef.current;
+    sidebarFocusRef.current = null;
+    if (want === 'rail') railBtnRef.current?.focus();
+    else if (want === 'hide') hideBtnRef.current?.focus();
+  }, [railOnly]);
+  // One name per exercise everywhere on this screen: the tracker's title
+  // ("Bicep curl", same as the HUD heading), else the picker's name.
+  const displayName = hud?.title || currentName;
+  const viewHint = viewHintFor(mode, hud);
+  const reps = repCounts[mode] || 0;
+  const hudReps = Array.isArray(hud?.reps) ? hud.reps : [];
+  const counter = !working ? null
+    : mode === 'PLANK' ? { label: displayName, value: Math.round(plankHoldSeconds), unit: 'sec' }
+    : repBasedModes.has(mode) ? { label: displayName, value: reps, unit: reps === 1 ? 'rep' : 'reps', line: counterLine(hud, hudReps, noPerson) }
+    : { label: displayName, text: 'Hold the position' };
+  const prompt = {
+    title: sessionActive ? 'Pick an exercise to begin' : 'Press Start workout to begin',
+    text: 'Side-on for squats and curls, facing the camera for raises and presses.',
+  };
+  // Nobody in view: how to stand for this exercise (the HUD is frozen, so its
+  // line would be stale). Else the tracker's coaching line once it has one, the
+  // engine's feedback for this exercise, or, before either, the same hint.
+  const engineLine = feedback.text && (!working || feedback.mode === mode) ? feedback : null;
+  // Someone else overlaps the user (or hides them): scoring paused (repTracker),
+  // chip top right. One state: the lock chip ("I lost you") is not shown then.
+  const occluded = working && Boolean(hud?.occluded);
+  // Framing check (useWorkoutHud / framing.js): the joints this exercise needs are not all
+  // in the picture - say what to change ("Step back, I can only see your chest") and show
+  // the framing guide on the camera until they are.
+  const misframed = working && !noPerson && !occluded && camera.status === 'ready' && framing && !framing.ok;
+  const banner = working && noPerson && !occluded ? { text: viewHint, tone: 'warn' }
+    : misframed ? { text: framing.message, tone: 'warn' }
+    : hud?.banner?.text ? hud.banner
+    : engineLine ? { text: friendlyFeedback(engineLine.text), tone: toneFromColor(color) }
+    : { text: viewHint, tone: 'neutral' };
+  const showBanner = camera.status === 'ready' && Boolean(banner?.text);
+
+  // Screen-reader announcements: rep done, paused, tracking again. Nothing else
+  // (the banner changes many times a rep and the voice coach already speaks).
+  const started = Boolean(hud && (hudReps.length > 0 || (Array.isArray(hud.series) && hud.series.length > 0)));
+  const paused = working && started && (noPerson || Boolean(hud?.gated));
+  const lost = tracking?.status === 'lost' && !occluded;
+  // Rep tiles under the camera on md+ (see the camera column below).
+  const repStrip = sessionActive && Boolean(mode) && repBasedModes.has(mode);
+  const repsDone = hudReps.length;
+
+  useEffect(() => {
+    const a = announceRef.current;
+    if (!working) { a.reps = repsDone; return undefined; }
+    if (repsDone <= a.reps) { a.reps = repsDone; return undefined; }
+    a.reps = repsDone;
+    // Read the rep once its score has settled.
+    const id = setTimeout(() => {
+      const list = hudRef.current?.reps;
+      const rep = Array.isArray(list) && list.length ? list[list.length - 1] : null;
+      const n = rep?.index ?? repsDone;
+      const score = typeof rep?.score === 'number' && Number.isFinite(rep.score) ? Math.round(rep.score) : null;
+      announce(score == null ? `Rep ${n} done.` : `Rep ${n} done, ${score} out of 100.`);
+    }, REP_ANNOUNCE_DELAY_MS);
+    return () => clearTimeout(id);
+  }, [repsDone, working, hudRef, announce]);
+
+  useEffect(() => {
+    const a = announceRef.current;
+    if (!paused) {
+      // Only "tracking again" for the same exercise; ending the set or
+      // switching exercise clears the pause silently.
+      if (a.paused) { if (a.pausedMode === mode && working) announce('Tracking again.'); a.paused = false; }
+      return undefined;
+    }
+    if (a.paused) return undefined;
+    const id = setTimeout(() => {
+      a.paused = true;
+      a.pausedMode = mode;
+      announce(lost ? 'I lost you. Step back into view.'
+        : occluded ? 'Paused while someone is in front of you.'
+        : 'Paused. Step back so I can see you.');
+    }, PAUSE_ANNOUNCE_MS);
+    return () => clearTimeout(id);
+  }, [paused, lost, occluded, mode, working, announce]);
 
   return (
     <div className="min-h-screen md:h-screen md:overflow-hidden bg-canvas text-ink font-sans flex flex-col md:flex-row">
+      {/* The one screen-reader live region: rep done, paused, tracking again. */}
+      <p className="sr-only" aria-live="polite" aria-atomic="true">{announcement}</p>
 
       {/* Reconnect / connecting overlay */}
       {wsStatus !== 'open' && (
@@ -511,7 +707,7 @@ function WorkoutView({ onExit }) {
           <div className="bg-surface border border-line rounded-3xl px-8 py-6 flex flex-col items-center gap-3 shadow-xl">
             <div className="h-8 w-8 rounded-full border-[3px] border-primary border-t-transparent animate-spin" />
             <p className="text-ink font-medium">
-              {wsStatus === 'reconnecting' ? 'Reconnecting to the AI engine...' : 'Connecting to the AI engine...'}
+              {wsStatus === 'reconnecting' ? 'Reconnecting to the AI engine\u2026' : 'Connecting to the AI engine\u2026'}
             </p>
             <p className="text-sm text-muted">Make sure server.py is running.</p>
           </div>
@@ -547,7 +743,7 @@ function WorkoutView({ onExit }) {
             </button>
           )}
           <span className="text-sm font-semibold tracking-tight">
-            {sessionActive && mode ? currentName : 'Workout'}
+            {sessionActive && mode ? displayName : 'Workout'}
           </span>
         </div>
         <div className="flex items-center gap-2">
@@ -568,7 +764,50 @@ function WorkoutView({ onExit }) {
       </div>
 
       {/* Sidebar (desktop) */}
-      <aside className="hidden md:flex md:flex-col md:w-80 shrink-0 bg-surface border-r border-line z-10">
+      <aside
+        id="workout-sidebar"
+        aria-label="Workout controls"
+        className={`hidden md:flex md:flex-col shrink-0 bg-surface border-r border-line z-10 ${railOnly ? 'md:w-20' : 'md:w-80'}`}
+      >
+        {railOnly ? (
+          <div className="flex flex-col items-center gap-5 py-6">
+            <button
+              type="button"
+              ref={railBtnRef}
+              onClick={() => { sidebarFocusRef.current = 'hide'; setSidebarOpen(true); }}
+              aria-expanded={false}
+              aria-controls="workout-sidebar"
+              className="flex flex-col items-center gap-1 text-[11px] font-medium text-muted hover:text-ink"
+            >
+              <span aria-hidden="true" className="w-11 h-11 rounded-full bg-tint border border-line hover:bg-primary-soft flex items-center justify-center text-ink transition-colors">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
+              </span>
+              Exercises
+            </button>
+            <button
+              type="button"
+              onClick={endWorkout}
+              title="End workout"
+              className="w-14 py-2 rounded-2xl bg-bad hover:bg-bad/90 text-white text-xs font-semibold flex flex-col items-center transition-colors"
+            >
+              End
+              <span className="tabular-nums font-normal">{formatDuration(elapsedSeconds)}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsVoiceEnabled(v => !v)}
+              role="switch"
+              aria-checked={isVoiceEnabled}
+              aria-label="Voice coaching"
+              className="flex flex-col items-center gap-1 text-[11px] font-medium text-muted hover:text-ink"
+            >
+              <span aria-hidden="true" className="w-11 h-11 rounded-full bg-tint border border-line hover:bg-primary-soft flex items-center justify-center text-sm transition-colors">
+                {isVoiceEnabled ? '🔊' : '🔇'}
+              </span>
+              {isVoiceEnabled ? 'Voice on' : 'Voice off'}
+            </button>
+          </div>
+        ) : (<>
         <div className="p-6 border-b border-line">
           <div className="flex items-center gap-3">
             {!sessionActive && (
@@ -583,6 +822,20 @@ function WorkoutView({ onExit }) {
             <h1 className="text-xl font-semibold tracking-tight">
               {sessionActive ? 'Workout in progress' : 'Ready to train?'}
             </h1>
+            {working && (
+              <button
+                type="button"
+                ref={hideBtnRef}
+                onClick={() => { sidebarFocusRef.current = 'rail'; setSidebarOpen(false); }}
+                aria-expanded={true}
+                aria-controls="workout-sidebar"
+                aria-label="Hide the exercise list"
+                title="Hide the exercise list"
+                className="ml-auto w-9 h-9 shrink-0 rounded-full bg-tint border border-line hover:bg-primary-soft flex items-center justify-center text-ink transition-colors"
+              >
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M15 6l-6 6 6 6" /></svg>
+              </button>
+            )}
           </div>
 
           <button
@@ -592,7 +845,7 @@ function WorkoutView({ onExit }) {
             }`}
           >
             {sessionActive
-              ? <>End workout <span className="tabular-nums font-normal opacity-90 ml-1">{formatDuration(elapsedSeconds)}</span></>
+              ? <>End workout <span className="tabular-nums font-normal ml-1">{formatDuration(elapsedSeconds)}</span></>
               : 'Start workout'}
           </button>
         </div>
@@ -606,7 +859,7 @@ function WorkoutView({ onExit }) {
             {exercises.map(ex => (
               <div key={ex.id} className="flex items-center gap-2">
                 <button
-                  onClick={() => setMode(ex.id)}
+                  onClick={() => { setMode(ex.id); setSidebarOpen(false); }}
                   disabled={!sessionActive}
                   aria-pressed={mode === ex.id}
                   className={`flex-1 min-w-0 text-left px-4 py-2.5 rounded-2xl transition-colors border disabled:opacity-50 disabled:cursor-not-allowed ${
@@ -677,86 +930,58 @@ function WorkoutView({ onExit }) {
             </div>
           </div>
         </div>
+        </>)}
       </aside>
 
-      {/* Main: camera in a rounded frame with light overlay cards */}
-      <main className="flex-1 flex flex-col pt-14 pb-16 md:p-6 min-h-screen md:min-h-0">
-        <div className="relative flex-1 bg-[#2A2745] md:rounded-[28px] overflow-hidden">
-          {/* Video feed - mirrored (selfie-view) for display only; the raw,
-              unmirrored frame is still what gets sent to MediaPipe/the backend,
-              so landmark data and L/R labeling are unaffected. */}
-          <video
-            ref={videoRef}
-            className="absolute inset-0 w-full h-full object-contain -scale-x-100"
-            playsInline
-            muted
-          />
-
-          {/* Canvas for skeletal lines - mirrored to match the video underneath */}
-          <canvas
-            ref={canvasRef}
-            className="absolute inset-0 w-full h-full object-contain -scale-x-100"
-          />
-
-          {/* Overlays */}
-          <div className="absolute inset-0 p-4 sm:p-6 pointer-events-none flex flex-col justify-between">
-
-            {/* Top: rep counter (left) + camera readings (right) */}
-            <div className="flex justify-between items-start gap-3">
-              {sessionActive && mode ? (
-                <div className="bg-surface rounded-3xl px-5 py-4 min-w-[150px] shadow-lg">
-                  <p className="text-sm font-medium text-muted">{currentName}</p>
-                  {mode === 'PLANK' ? (
-                    <p className="mt-0.5">
-                      <span className="text-6xl font-semibold tabular-nums leading-none text-primary">{Math.round(plankHoldSeconds)}</span>
-                      <span className="text-base text-muted ml-1.5">sec</span>
-                    </p>
-                  ) : repBasedModes.has(mode) ? (
-                    <p className="mt-0.5">
-                      <span className="text-6xl font-semibold tabular-nums leading-none text-primary">{repCounts[mode] || 0}</span>
-                      <span className="text-base text-muted ml-1.5">{(repCounts[mode] || 0) === 1 ? 'rep' : 'reps'}</span>
-                    </p>
-                  ) : (
-                    <p className="text-base font-medium text-ink mt-1">Hold the position</p>
-                  )}
-                </div>
-              ) : (
-                <div className="bg-surface/95 rounded-3xl px-5 py-4 max-w-xs shadow-lg">
-                  <p className="text-base font-semibold text-ink">
-                    {sessionActive ? 'Pick an exercise to begin' : 'Press Start workout to begin'}
-                  </p>
-                  <p className="text-sm text-muted mt-0.5">Stand side-on so your whole body is in view.</p>
-                </div>
-              )}
-
-              {telemetry.length > 0 && (
-                <div className="bg-surface/90 rounded-2xl px-4 py-3 shadow-lg hidden sm:block">
-                  <p className="text-xs font-medium text-muted mb-1">Camera readings</p>
-                  {telemetry.map((stat, i) => (
-                    <div key={i} className="text-sm tabular-nums text-ink">{stat}</div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Bottom: live feedback, coloured by how the form looks */}
-            <div className="flex justify-center mb-4 md:mb-2">
-              <div
-                role="status"
-                aria-live="polite"
-                className={`flex items-center gap-3 pl-3 pr-6 py-3 rounded-full shadow-xl transition-colors duration-300 ${tone.pill}`}
-              >
-                <span className={`w-10 h-10 shrink-0 rounded-full flex items-center justify-center text-white text-lg font-bold ${tone.dot}`} aria-hidden="true">
-                  {tone.icon}
-                </span>
-                <span>
-                  <span className={`block text-xs font-semibold ${tone.labelText}`}>{tone.label}</span>
-                  <span className="block text-xl sm:text-2xl font-semibold tracking-tight text-ink">{friendlyFeedback(feedback)}</span>
-                </span>
-              </div>
-            </div>
+      {/* Main: camera card + coaching HUD (right column on md+, stacked below on mobile) */}
+      <main className="flex-1 min-w-0 flex flex-col md:flex-row gap-4 md:gap-6 pt-14 pb-20 md:p-6 min-h-screen md:min-h-0">
+        {/* Camera column. The card hugs the video's shape (--ar = videoWidth /
+            videoHeight, portrait on an upright phone), capped by the screen
+            height, and the coaching line sits right under it, so it never
+            covers the body. On md+ the line takes the card's width and its text
+            grows with it (@container) to stay readable from 2-3 m. On md+ the
+            rep tiles sit under the line (RepStrip, large), in the room a
+            landscape card leaves below it; the card's height cap leaves them
+            room (19.5rem = padding + coaching line + tiles) for upright streams. */}
+        <div className="flex flex-col md:flex-1 md:min-w-0">
+          <div
+            style={{ '--ar': aspect }}
+            className={`@container flex flex-col gap-3 w-full md:mx-auto ${repStrip
+              ? 'md:w-[min(100%,calc((100svh_-_19.5rem)*var(--ar)))]'
+              : 'md:w-[min(100%,calc((100svh_-_13rem)*var(--ar)))]'}`}
+          >
+            <CameraStage
+              videoRef={videoRef}
+              canvasRef={canvasRef}
+              status={camera.status}
+              message={camera.message}
+              onRetry={() => setCameraRetry(n => n + 1)}
+              aspect={aspect}
+              counter={counter}
+              prompt={prompt}
+              tracking={working && !occluded ? tracking : null}
+              topRight={occluded && camera.status === 'ready' ? <OccludedChip /> : null}
+              guide={Boolean(misframed)}
+              className={`shrink-0 mx-auto w-[min(100%,calc(62svh*var(--ar)))] md:w-full ${aspect < 0.95 ? 'rounded-3xl' : ''}`}
+            />
+            {showBanner && (
+              <CoachBanner text={banner.text} tone={banner.tone} size="lg" className="mx-4 md:mx-0" />
+            )}
+            {repStrip && <RepStrip hud={hud} repCount={reps} away={working && noPerson} className="hidden md:block" />}
           </div>
         </div>
+        {sessionActive && mode && (
+          <HudPanel
+            hud={misframed && hud ? { ...hud, gated: true, viewHint: framing.message } : hud}
+            repCount={reps}
+            mode={mode}
+            name={currentName}
+            away={working && noPerson}
+            showBanner={false}
+            tilesOnDesktop={!repStrip}
+            className="px-4 md:px-0 md:w-[380px] md:shrink-0 md:overflow-y-auto md:pb-2"
+          />
+        )}
       </main>
 
       {/* Mobile bottom bar: exercise picker */}

@@ -174,6 +174,28 @@ MISHAP_EXPLANATIONS = {
             _SRC_CORE,
         ],
     },
+    # Logged so a set of half squats shows up in the report instead of just
+    # going uncounted (exercise_specs.SQUAT_HALF_REP).
+    "HALF REP - GO DEEPER": {
+        "label": "Half Rep (Squat Not Deep Enough)",
+        "evidence": "coaching",
+        "explanation": (
+            "You stood back up before your hips got down to about knee height, so that squat "
+            "was not counted as a rep. This is not an injury risk. It is a technique tip: a "
+            "shallow squat works your legs through less of their range than a full one."
+        ),
+        "prevention": {
+            "fix": "Sit your hips down and back until the tops of your thighs are about level "
+                   "with your knees, then stand up.",
+            "drill": "Squat down to a chair or box at knee height, touch it lightly and stand "
+                     "back up, without sitting down on it.",
+            "progression": "If you can't reach that depth with control, use less weight, or no "
+                           "weight, until you can.",
+        },
+        "sources": [
+            ("FM722", "p. 8-8, squat check points"),
+        ],
+    },
 
     # ------------------------------------------------------------------ PLANK
     "STRAIGHTEN HIPS": {
@@ -542,6 +564,50 @@ MISHAP_EXPLANATIONS = {
             "progression": "If you have to rock back to move the weight, lower it.",
         },
         "sources": [("FM722", "p. 6-50 and 6-51, lat pulldown")],
+    },
+
+    # ------------------------------------------------------------------ PULL-UP
+    # Logged so a set of partial pull-ups shows up in the report instead of
+    # just going uncounted (exercise_specs _pull_half_rep), like the squat's.
+    "HALF REP - CHIN OVER THE BAR": {
+        "label": "Half Rep (Pull-up Stopped Short)",
+        "evidence": "coaching",
+        "explanation": (
+            "You lowered yourself before your chin got up to the bar, so that pull-up was not "
+            "counted as a rep. This is not an injury risk. It is a technique tip: a short pull "
+            "works your back and arms through less of their range than a full one."
+        ),
+        "prevention": {
+            "fix": "From a straight-arm hang, pull your elbows down toward your ribs until your "
+                   "chin is above the bar, then lower all the way back down.",
+            "drill": "Slow negatives: step or jump up so your chin is over the bar, then lower "
+                     "yourself as slowly as you can to a straight-arm hang.",
+            "progression": "If you can't reach the bar yet, use an assistance band or an assisted "
+                           "pull-up machine until you can.",
+        },
+        "sources": [("FM722", "p. 9-45, pull-up: pull until the chin is above the bar")],
+    },
+
+    # ------------------------------------------------------------------ HIP THRUST
+    # Logged so a set of partial hip thrusts shows up in the report instead of
+    # just going uncounted (exercise_specs ht_half_rep), like the squat's.
+    "HALF REP - HIPS ALL THE WAY UP": {
+        "label": "Half Rep (Hip Thrust Not Locked Out)",
+        "evidence": "coaching",
+        "explanation": (
+            "Your hips came back down before your body reached a straight line from your "
+            "shoulders to your knees, so that hip thrust was not counted as a rep. This is not "
+            "an injury risk. It is a technique tip: the top of the lift is where your glutes "
+            "work hardest."
+        ),
+        "prevention": {
+            "fix": "Drive your hips up until your shoulders, hips and knees are in a straight line, "
+                   "squeeze your glutes for a moment, then lower.",
+            "drill": "Glute bridges on the floor: lift your hips until your body is straight from "
+                     "shoulders to knees and hold for a few seconds, without arching your back.",
+            "progression": "If you can't reach the top with control, use less weight until you can.",
+        },
+        "sources": [("FM722", "p. 6-14, back bridge: raise the hips until trunk and thighs are straight")],
     },
 
 }
